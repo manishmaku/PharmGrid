@@ -1,0 +1,6 @@
+{
+  "name": "PharmGrid — Medicine Supply Intelligence",
+  "description": "AI-powered hospital medicine supply intelligence platform predicting stockouts, preventing expiry wastage, and coordinating cross-facility stock redistribution.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
