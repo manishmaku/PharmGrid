@@ -190,3 +190,75 @@ export function createRateLimiter(options: { windowMs: number; maxRequests: numb
     next();
   };
 }
+
+const ALLOWED_MEDICINE_IDS = new Set([
+  'ALL',
+  'MED-X',
+  'MED-Y',
+  'MED-Z',
+  'MED-H',
+  'MED-M',
+  'MED-S',
+  'MED-O',
+]);
+const ALLOWED_POLICIES = new Set(['auto_transfer', 'auto_order', 'transfer_then_order']);
+const ALLOWED_ACTION_TYPES = new Set([
+  'dispatch_transfer',
+  'place_order',
+  'advance_days',
+  'enable_autopilot',
+  'disable_autopilot',
+]);
+
+export function sanitizeAgentCommandPlan(raw: unknown) {
+  const obj = isPlainObject(raw) ? raw : {};
+  const explanation =
+    sanitizeText(obj.explanation, 500) ||
+    'Updated automation plan based on your command.';
+
+  const rawRules = Array.isArray(obj.newRules) ? obj.newRules.slice(0, 5) : [];
+  const newRules = rawRules
+    .filter(isPlainObject)
+    .map((r) => {
+      const medId = typeof r.medicineId === 'string' && ALLOWED_MEDICINE_IDS.has(r.medicineId)
+        ? r.medicineId
+        : 'ALL';
+      const policy = typeof r.policy === 'string' && ALLOWED_POLICIES.has(r.policy)
+        ? r.policy
+        : 'transfer_then_order';
+      const rawDays = typeof r.triggerDaysLeft === 'number' && Number.isFinite(r.triggerDaysLeft)
+        ? r.triggerDaysLeft
+        : 7;
+      const triggerDaysLeft = Math.max(1, Math.min(60, Math.round(rawDays)));
+      const orderQty =
+        typeof r.orderQuantityOverride === 'number' && Number.isFinite(r.orderQuantityOverride)
+          ? Math.max(10, Math.min(2000, Math.round(r.orderQuantityOverride)))
+          : undefined;
+      return {
+        label: sanitizeText(r.label, 120) || `Keep ${medId} above ${triggerDaysLeft} days`,
+        medicineId: medId,
+        triggerDaysLeft,
+        policy,
+        ...(orderQty !== undefined ? { orderQuantityOverride: orderQty } : {}),
+      };
+    });
+
+  const rawActions = Array.isArray(obj.immediateActions) ? obj.immediateActions.slice(0, 6) : [];
+  const immediateActions = rawActions
+    .filter(isPlainObject)
+    .filter((a) => typeof a.type === 'string' && ALLOWED_ACTION_TYPES.has(a.type))
+    .map((a) => ({
+      type: a.type as string,
+      ...(typeof a.medicineId === 'string' && ALLOWED_MEDICINE_IDS.has(a.medicineId)
+        ? { medicineId: a.medicineId }
+        : {}),
+      ...(typeof a.quantity === 'number' && Number.isFinite(a.quantity)
+        ? { quantity: Math.max(1, Math.min(2000, Math.round(a.quantity))) }
+        : {}),
+      ...(typeof a.days === 'number' && Number.isFinite(a.days)
+        ? { days: Math.max(1, Math.min(14, Math.round(a.days))) }
+        : {}),
+    }));
+
+  return { explanation, newRules, immediateActions };
+}

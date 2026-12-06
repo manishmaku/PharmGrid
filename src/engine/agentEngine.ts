@@ -1,0 +1,278 @@
+import type {
+  AgentLogEntry,
+  AgentRule,
+  CellForecast,
+  ConsumptionRecord,
+  Facility,
+  InventoryBatch,
+  Medicine,
+  OrderedProcurementRecord,
+  ProcurementRecommendation,
+  ResolvedTransferRecord,
+  TransferProposal,
+} from '../types/supply';
+import {
+  applyTransferToBatches,
+  computeCellForecasts,
+  generateProcurementPlan,
+  generateTransferProposals,
+} from './supplyEngine';
+
+export function createDefaultAgentRules(): AgentRule[] {
+  return [
+    {
+      id: 'RULE-SHARE-LOW',
+      label: 'Auto-share stock when any clinic drops below 6 days left',
+      medicineId: 'ALL',
+      triggerDaysLeft: 6,
+      policy: 'auto_transfer',
+      enabled: true,
+    },
+    {
+      id: 'RULE-REORDER-DEFICIT',
+      label: 'Auto-order from supplier when combined stock drops below 14 days left',
+      medicineId: 'ALL',
+      triggerDaysLeft: 14,
+      policy: 'auto_order',
+      enabled: true,
+    },
+    {
+      id: 'RULE-INSULIN-GUARD',
+      label: 'Keep Insulin Glargine above 8 days left at every clinic',
+      medicineId: 'MED-Z',
+      triggerDaysLeft: 8,
+      policy: 'transfer_then_order',
+      orderQuantityOverride: 80,
+      enabled: true,
+    },
+  ];
+}
+
+/**
+ * Simulates `days` passing across all facilities:
+ * - Consumes dailyBurnRate * days from oldest-expiry batches first (FEFO)
+ * - Decrements daysUntilExpiry by `days`
+ * - Drops depleted or expired batches cleanly
+ */
+export function advanceInventoryByDays(
+  batches: InventoryBatch[],
+  consumption: ConsumptionRecord[],
+  facilities: Facility[],
+  medicines: Medicine[],
+  days: number,
+): InventoryBatch[] {
+  const safeDays = Math.max(1, Math.min(30, Math.floor(days)));
+  const consMap = new Map<string, number>();
+  for (const c of consumption) {
+    consMap.set(`${c.facilityId}::${c.medicineId}`, c.dailyBurnRate);
+  }
+
+  const nextBatches: InventoryBatch[] = [];
+
+  for (const med of medicines) {
+    for (const fac of facilities) {
+      const burn = consMap.get(`${fac.id}::${med.id}`) ?? 1;
+      let toConsume = Math.round(burn * safeDays);
+
+      const cellBatches = batches
+        .filter((b) => b.facilityId === fac.id && b.medicineId === med.id && b.quantity > 0)
+        .map((b) => ({ ...b }))
+        .sort((a, b) => a.daysUntilExpiry - b.daysUntilExpiry);
+
+      for (const batch of cellBatches) {
+        const used = Math.min(batch.quantity, toConsume);
+        batch.quantity -= used;
+        toConsume -= used;
+        batch.daysUntilExpiry -= safeDays;
+
+        if (batch.quantity > 0 && batch.daysUntilExpiry > 0) {
+          nextBatches.push(batch);
+        }
+      }
+    }
+  }
+
+  return nextBatches;
+}
+
+export interface AutopilotRunResult {
+  updatedBatches: InventoryBatch[];
+  newResolvedTransfers: Record<string, ResolvedTransferRecord>;
+  newOrderedPOs: Record<string, OrderedProcurementRecord>;
+  newLogs: AgentLogEntry[];
+}
+
+/**
+ * Evaluates active AgentRules against current inventory forecasts and automatically
+ * dispatches transfers or initiates supplier purchase orders when thresholds are crossed.
+ */
+export function evaluateAgentAutomation(params: {
+  facilities: Facility[];
+  medicines: Medicine[];
+  batches: InventoryBatch[];
+  consumption: ConsumptionRecord[];
+  rules: AgentRule[];
+  existingResolvedTransfers: Record<string, ResolvedTransferRecord>;
+  existingOrderedPOs: Record<string, OrderedProcurementRecord>;
+  simulatedDay: number;
+}): AutopilotRunResult {
+  const {
+    facilities,
+    medicines,
+    consumption,
+    rules,
+    existingResolvedTransfers,
+    existingOrderedPOs,
+    simulatedDay,
+  } = params;
+
+  let workingBatches = params.batches.map((b) => ({ ...b }));
+  const newResolvedTransfers: Record<string, ResolvedTransferRecord> = {
+    ...existingResolvedTransfers,
+  };
+  const newOrderedPOs: Record<string, OrderedProcurementRecord> = {
+    ...existingOrderedPOs,
+  };
+  const newLogs: AgentLogEntry[] = [];
+  const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+  const activeRules = rules.filter((r) => r.enabled);
+  if (activeRules.length === 0) {
+    return { updatedBatches: workingBatches, newResolvedTransfers, newOrderedPOs, newLogs };
+  }
+
+  let stepSeq = 0;
+
+  // Pass 1: Automated clinic-to-clinic transfers
+  const forecastsAfterCheck1: CellForecast[] = computeCellForecasts(
+    facilities,
+    medicines,
+    workingBatches,
+    consumption,
+  );
+  const transferProposals: TransferProposal[] = generateTransferProposals(
+    facilities,
+    medicines,
+    forecastsAfterCheck1,
+  );
+
+  for (const proposal of transferProposals) {
+    if (newResolvedTransfers[proposal.id]) continue;
+
+    const matchingRule = activeRules.find(
+      (r) =>
+        (r.medicineId === 'ALL' || r.medicineId === proposal.medicineId) &&
+        (r.policy === 'auto_transfer' || r.policy === 'transfer_then_order') &&
+        proposal.destDaysCoverBefore <= r.triggerDaysLeft,
+    );
+
+    if (!matchingRule) continue;
+
+    stepSeq += 1;
+    const { updatedBatches, movedQty } = applyTransferToBatches(
+      workingBatches,
+      proposal,
+      proposal.recommendedQty,
+      `auto-${Date.now()}-${stepSeq}`,
+    );
+
+    if (movedQty > 0) {
+      workingBatches = updatedBatches;
+      newResolvedTransfers[proposal.id] = {
+        proposalSnapshot: proposal,
+        status: 'dispatched',
+        qty: movedQty,
+        actor: 'PharmGrid Autopilot Agent',
+        updatedAt: nowTime,
+      };
+      newLogs.push({
+        id: `AGL-${Date.now()}-${stepSeq}`,
+        timestamp: nowTime,
+        simulatedDay,
+        source: 'autopilot',
+        actionSummary: `Auto-sent ${movedQty} ${proposal.unit} of ${proposal.medicineName} (${proposal.fromFacilityCode} → ${proposal.toFacilityCode})`,
+        reason: `Triggered by "${matchingRule.label}" because ${proposal.toFacilityCode} dropped to ${proposal.destDaysCoverBefore} days left.`,
+      });
+    }
+  }
+
+  // Pass 2: Recompute forecasts after transfers and evaluate automated supplier orders
+  const forecastsAfterTransfers = computeCellForecasts(
+    facilities,
+    medicines,
+    workingBatches,
+    consumption,
+  );
+  const resolvedList = Object.entries(newResolvedTransfers).map(([, rec]) => ({
+    ...rec.proposalSnapshot,
+    status: rec.status,
+  }));
+  const updatedProposals = generateTransferProposals(facilities, medicines, forecastsAfterTransfers);
+  const combinedTransfers = [...updatedProposals, ...resolvedList];
+
+  const procurementList: ProcurementRecommendation[] = generateProcurementPlan(
+    facilities,
+    medicines,
+    forecastsAfterTransfers,
+    combinedTransfers,
+  );
+
+  for (const med of medicines) {
+    const poId = `PO-${med.id}`;
+    if (newOrderedPOs[poId]) continue;
+
+    const medCells = forecastsAfterTransfers.filter((f) => f.medicineId === med.id);
+    const totalStock = medCells.reduce((s, c) => s + c.totalUnits, 0);
+    const totalBurn = medCells.reduce((s, c) => s + c.dailyBurnRate, 0);
+    const networkDays = totalBurn > 0 ? Number((totalStock / totalBurn).toFixed(1)) : 999;
+    const lowestCellDays = Math.min(...medCells.map((c) => c.daysOfCover));
+
+    const existingPO = procurementList.find((p) => p.medicineId === med.id);
+
+    const matchingOrderRule = activeRules.find((r) => {
+      if (r.medicineId !== 'ALL' && r.medicineId !== med.id) return false;
+      if (r.policy !== 'auto_order' && r.policy !== 'transfer_then_order') return false;
+      // Specific-medicine rules check lowest clinic or network days; ALL rules check network days
+      if (r.medicineId !== 'ALL') {
+        return lowestCellDays <= r.triggerDaysLeft || networkDays <= r.triggerDaysLeft;
+      }
+      return networkDays <= r.triggerDaysLeft && Boolean(existingPO);
+    });
+
+    if (!matchingOrderRule) continue;
+
+    // For transfer_then_order, only place supplier order if no active transfer already rescued the lowest clinic
+    if (matchingOrderRule.policy === 'transfer_then_order' && lowestCellDays > matchingOrderRule.triggerDaysLeft) {
+      continue;
+    }
+
+    const orderQty =
+      matchingOrderRule.orderQuantityOverride && matchingOrderRule.orderQuantityOverride >= 10
+        ? matchingOrderRule.orderQuantityOverride
+        : existingPO?.recommendedOrderQty ?? med.minOrderQty;
+
+    stepSeq += 1;
+    newOrderedPOs[poId] = {
+      status: 'ordered',
+      qty: orderQty,
+      approvedBy: 'PharmGrid Autopilot Agent',
+      updatedAt: nowTime,
+    };
+
+    newLogs.push({
+      id: `AGL-${Date.now()}-${stepSeq}`,
+      timestamp: nowTime,
+      simulatedDay,
+      source: 'autopilot',
+      actionSummary: `Auto-ordered ${orderQty} ${med.unit} of ${med.name} from ${med.supplierName}`,
+      reason: `Triggered by "${matchingOrderRule.label}" (${networkDays}d combined supply left; lowest clinic at ${lowestCellDays.toFixed(1)}d).`,
+    });
+  }
+
+  return {
+    updatedBatches: workingBatches,
+    newResolvedTransfers,
+    newOrderedPOs,
+    newLogs,
+  };
+}

@@ -5,6 +5,7 @@ import {
   ArrowLeftRight,
   ShoppingBag,
   BrainCircuit,
+  Bot,
   RotateCcw,
   Menu,
   X,
@@ -23,12 +24,20 @@ import {
   generateTransferProposals,
 } from './engine/supplyEngine';
 import {
+  advanceInventoryByDays,
+  createDefaultAgentRules,
+  evaluateAgentAutomation,
+} from './engine/agentEngine';
+import {
   clearSupplyState,
   loadSupplyState,
   saveSupplyState,
 } from './store/supplyStore';
 import type {
   AIDecisionBrief,
+  AgentCommandPlan,
+  AgentLogEntry,
+  AgentRule,
   AuditLogEntry,
   ConsumptionRecord,
   InventoryBatch,
@@ -51,11 +60,14 @@ const ProcurementView = lazy(() =>
 const AIDecisionView = lazy(() =>
   import('./components/AIDecisionView').then((m) => ({ default: m.AIDecisionView })),
 );
+const AgentView = lazy(() =>
+  import('./components/AgentView').then((m) => ({ default: m.AgentView })),
+);
 const CellInspectorDrawer = lazy(() =>
   import('./components/CellInspectorDrawer').then((m) => ({ default: m.CellInspectorDrawer })),
 );
 
-type NavTab = 'overview' | 'expiry' | 'redistribution' | 'procurement' | 'ai';
+type NavTab = 'overview' | 'expiry' | 'redistribution' | 'procurement' | 'ai' | 'agent';
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'overview', label: 'Stock Overview', icon: Activity },
@@ -63,6 +75,7 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ 
   { id: 'redistribution', label: 'Share Between Clinics', icon: ArrowLeftRight },
   { id: 'procurement', label: 'New Orders', icon: ShoppingBag },
   { id: 'ai', label: 'AI Supply Advisor', icon: BrainCircuit },
+  { id: 'agent', label: 'Supply Agent', icon: Bot },
 ];
 
 export default function App() {
@@ -72,6 +85,7 @@ export default function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [scenarioId, setScenarioId] = useState<string>(initial.scenarioId);
+  const [simulatedDay, setSimulatedDay] = useState<number>(initial.simulatedDay ?? 0);
   const [batches, setBatches] = useState<InventoryBatch[]>(initial.batches);
   const [consumption, setConsumption] = useState<ConsumptionRecord[]>(initial.consumption);
   const [medicinesState, setMedicinesState] = useState<Medicine[]>(initial.medicines);
@@ -83,6 +97,16 @@ export default function App() {
     initial.orderedPOs,
   );
   const [auditLog, setAuditLog] = useState<AuditLogEntry[]>(initial.auditLog);
+
+  // Supply Agent Autopilot State
+  const [agentEnabled, setAgentEnabled] = useState<boolean>(Boolean(initial.agentEnabled));
+  const [agentRules, setAgentRules] = useState<AgentRule[]>(
+    initial.agentRules ?? createDefaultAgentRules(),
+  );
+  const [agentLogs, setAgentLogs] = useState<AgentLogEntry[]>(initial.agentLogs ?? []);
+  const [isRunningCommand, setIsRunningCommand] = useState(false);
+  const [commandError, setCommandError] = useState<string | null>(null);
+  const [lastCommandNote, setLastCommandNote] = useState<string | null>(null);
 
   const [inspectedCell, setInspectedCell] = useState<{ facilityId: string; medicineId: string } | null>(
     null,
@@ -99,21 +123,29 @@ export default function App() {
     saveSupplyState({
       schemaVersion: 1,
       scenarioId,
+      simulatedDay,
       batches,
       consumption,
       medicines: medicinesState,
       resolvedTransfers,
       orderedPOs,
       auditLog,
+      agentEnabled,
+      agentRules,
+      agentLogs,
     });
   }, [
     scenarioId,
+    simulatedDay,
     batches,
     consumption,
     medicinesState,
     resolvedTransfers,
     orderedPOs,
     auditLog,
+    agentEnabled,
+    agentRules,
+    agentLogs,
   ]);
 
   // Close mobile nav on Escape key
@@ -226,10 +258,303 @@ export default function App() {
     }
 
     setBatches(freshBatches);
+    setSimulatedDay(0);
+    setAgentLogs([]);
+    setLastCommandNote(null);
+    setCommandError(null);
     setAiBrief(null);
     setBriefError(null);
     const presetLabel = SCENARIO_PRESETS.find((p) => p.id === newScenarioId)?.label ?? newScenarioId;
     setStatusMessage(`Loaded scenario: ${presetLabel}.`);
+  };
+
+  const runAutopilotEvaluation = (
+    targetBatches: InventoryBatch[],
+    targetDay: number,
+    rulesToRun: AgentRule[],
+    currentResolved: Record<string, ResolvedTransferRecord>,
+    currentOrders: Record<string, OrderedProcurementRecord>,
+  ) => {
+    const result = evaluateAgentAutomation({
+      facilities: FACILITIES,
+      medicines: medicinesState,
+      batches: targetBatches,
+      consumption,
+      rules: rulesToRun,
+      existingResolvedTransfers: currentResolved,
+      existingOrderedPOs: currentOrders,
+      simulatedDay: targetDay,
+    });
+
+    setBatches(result.updatedBatches);
+    setResolvedTransfers(result.newResolvedTransfers);
+    setOrderedPOs(result.newOrderedPOs);
+
+    if (result.newLogs.length > 0) {
+      setAgentLogs((prev) => [...result.newLogs, ...prev]);
+      const auditAdditions: AuditLogEntry[] = result.newLogs.map((l) => ({
+        id: `AUD-${l.id}`,
+        timestamp: l.timestamp,
+        actor: 'PharmGrid Autopilot Agent',
+        actionType: l.actionSummary.includes('Auto-ordered')
+          ? 'procurement_approved'
+          : 'transfer_approved',
+        summary: l.actionSummary,
+      }));
+      setAuditLog((prev) => [...auditAdditions, ...prev]);
+      setStatusMessage(`Autopilot took ${result.newLogs.length} automatic action(s).`);
+    }
+
+    return result;
+  };
+
+  const handleToggleAgentMode = (enabled: boolean) => {
+    setAgentEnabled(enabled);
+    if (enabled) {
+      const res = runAutopilotEvaluation(
+        batches,
+        simulatedDay,
+        agentRules,
+        resolvedTransfers,
+        orderedPOs,
+      );
+      setLastCommandNote(
+        res.newLogs.length > 0
+          ? `Autopilot activated and executed ${res.newLogs.length} pending action(s).`
+          : 'Autopilot activated. Monitoring clinic stock continuously.',
+      );
+    } else {
+      setLastCommandNote('Autopilot paused. Manual approval mode active.');
+    }
+  };
+
+  const handleAdvanceDays = (days: number) => {
+    const nextDay = simulatedDay + days;
+    const nextBatches = advanceInventoryByDays(
+      batches,
+      consumption,
+      FACILITIES,
+      medicinesState,
+      days,
+    );
+    setSimulatedDay(nextDay);
+
+    if (agentEnabled) {
+      const res = runAutopilotEvaluation(
+        nextBatches,
+        nextDay,
+        agentRules,
+        resolvedTransfers,
+        orderedPOs,
+      );
+      setLastCommandNote(
+        res.newLogs.length > 0
+          ? `Day ${nextDay}: Autopilot detected low stock and ran ${res.newLogs.length} action(s).`
+          : `Simulated to Day ${nextDay}. All rules within safe levels.`,
+      );
+    } else {
+      setBatches(nextBatches);
+      setLastCommandNote(`Simulated to Day ${nextDay} (Manual mode).`);
+    }
+  };
+
+  const handleRunRulesNow = () => {
+    const res = runAutopilotEvaluation(
+      batches,
+      simulatedDay,
+      agentRules,
+      resolvedTransfers,
+      orderedPOs,
+    );
+    setLastCommandNote(
+      res.newLogs.length > 0
+        ? `Executed ${res.newLogs.length} automatic action(s) matching active rules.`
+        : 'Checked all clinics—no new actions triggered by current rules.',
+    );
+  };
+
+  const handleToggleRule = (ruleId: string) => {
+    setAgentRules((prev) =>
+      prev.map((r) => (r.id === ruleId ? { ...r, enabled: !r.enabled } : r)),
+    );
+  };
+
+  const handleAddRule = (rule: Omit<AgentRule, 'id'>) => {
+    setAgentRules((prev) => [
+      { ...rule, id: `RULE-${Date.now()}` },
+      ...prev,
+    ]);
+    setStatusMessage(`Added rule: ${rule.label}`);
+  };
+
+  const handleDeleteRule = (ruleId: string) => {
+    setAgentRules((prev) => prev.filter((r) => r.id !== ruleId));
+  };
+
+  const handleSendAgentCommand = async (command: string) => {
+    setIsRunningCommand(true);
+    setCommandError(null);
+    try {
+      const res = await fetch('/api/ai/agent-command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          command,
+          snapshot: buildNetworkSnapshot(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Unable to process agent command.');
+      }
+
+      const plan = data as AgentCommandPlan;
+      const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+      let workingRules = [...agentRules];
+      if (plan.newRules.length > 0) {
+        const added: AgentRule[] = plan.newRules.map((nr, idx) => ({
+          id: `RULE-AI-${Date.now()}-${idx}`,
+          label: nr.label,
+          medicineId: nr.medicineId,
+          triggerDaysLeft: nr.triggerDaysLeft,
+          policy: nr.policy,
+          orderQuantityOverride: nr.orderQuantityOverride,
+          enabled: true,
+        }));
+        workingRules = [...added, ...workingRules];
+        setAgentRules(workingRules);
+      }
+
+      let nextDay = simulatedDay;
+      let workingBatches = batches.map((b) => ({ ...b }));
+      let workingResolved = { ...resolvedTransfers };
+      let workingOrders = { ...orderedPOs };
+      let nextAutopilotState = agentEnabled;
+      const commandLogs: AgentLogEntry[] = [];
+
+      for (const act of plan.immediateActions) {
+        if (act.type === 'enable_autopilot') {
+          nextAutopilotState = true;
+        } else if (act.type === 'disable_autopilot') {
+          nextAutopilotState = false;
+        } else if (act.type === 'advance_days') {
+          const days = Math.max(1, Math.min(14, act.days ?? 1));
+          nextDay += days;
+          workingBatches = advanceInventoryByDays(
+            workingBatches,
+            consumption,
+            FACILITIES,
+            medicinesState,
+            days,
+          );
+          commandLogs.push({
+            id: `AGL-CMD-${Date.now()}-${commandLogs.length}`,
+            timestamp: nowTime,
+            simulatedDay: nextDay,
+            source: 'command',
+            actionSummary: `Simulated +${days} day(s) forward (now Day ${nextDay})`,
+            reason: `Requested via command: "${command}"`,
+          });
+        } else if (act.type === 'dispatch_transfer') {
+          const liveForecasts = computeCellForecasts(
+            FACILITIES,
+            medicinesState,
+            workingBatches,
+            consumption,
+          );
+          const liveProposals = generateTransferProposals(FACILITIES, medicinesState, liveForecasts);
+          const matching = liveProposals.filter(
+            (p) =>
+              !workingResolved[p.id] &&
+              (!act.medicineId || act.medicineId === 'ALL' || p.medicineId === act.medicineId),
+          );
+          for (const prop of matching) {
+            const qty = act.quantity ? Math.min(prop.maxTransferableQty, act.quantity) : prop.recommendedQty;
+            const { updatedBatches, movedQty } = applyTransferToBatches(
+              workingBatches,
+              prop,
+              qty,
+              `cmd-${Date.now()}-${commandLogs.length}`,
+            );
+            if (movedQty > 0) {
+              workingBatches = updatedBatches;
+              workingResolved[prop.id] = {
+                proposalSnapshot: prop,
+                status: 'dispatched',
+                qty: movedQty,
+                actor: 'Supply Agent Command',
+                updatedAt: nowTime,
+              };
+              commandLogs.push({
+                id: `AGL-CMD-${Date.now()}-${commandLogs.length}`,
+                timestamp: nowTime,
+                simulatedDay: nextDay,
+                source: 'command',
+                actionSummary: `Sent ${movedQty} ${prop.unit} of ${prop.medicineName} (${prop.fromFacilityCode} → ${prop.toFacilityCode})`,
+                reason: `Executed direct command: "${command}"`,
+              });
+            }
+          }
+        } else if (act.type === 'place_order') {
+          const targetMeds = medicinesState.filter(
+            (m) => act.medicineId === 'ALL' || m.id === act.medicineId,
+          );
+          for (const med of targetMeds) {
+            const poId = `PO-${med.id}`;
+            if (workingOrders[poId]) continue;
+            const qty = act.quantity ?? med.minOrderQty;
+            workingOrders[poId] = {
+              status: 'ordered',
+              qty,
+              approvedBy: 'Supply Agent Command',
+              updatedAt: nowTime,
+            };
+            commandLogs.push({
+              id: `AGL-CMD-${Date.now()}-${commandLogs.length}`,
+              timestamp: nowTime,
+              simulatedDay: nextDay,
+              source: 'command',
+              actionSummary: `Ordered ${qty} ${med.unit} of ${med.name} from ${med.supplierName}`,
+              reason: `Executed direct command: "${command}"`,
+            });
+          }
+        }
+      }
+
+      setAgentEnabled(nextAutopilotState);
+      setSimulatedDay(nextDay);
+
+      if (nextAutopilotState) {
+        const autoRes = evaluateAgentAutomation({
+          facilities: FACILITIES,
+          medicines: medicinesState,
+          batches: workingBatches,
+          consumption,
+          rules: workingRules,
+          existingResolvedTransfers: workingResolved,
+          existingOrderedPOs: workingOrders,
+          simulatedDay: nextDay,
+        });
+        workingBatches = autoRes.updatedBatches;
+        workingResolved = autoRes.newResolvedTransfers;
+        workingOrders = autoRes.newOrderedPOs;
+        commandLogs.push(...autoRes.newLogs);
+      }
+
+      setBatches(workingBatches);
+      setResolvedTransfers(workingResolved);
+      setOrderedPOs(workingOrders);
+      if (commandLogs.length > 0) {
+        setAgentLogs((prev) => [...commandLogs, ...prev]);
+      }
+      setLastCommandNote(plan.explanation);
+      setStatusMessage(plan.explanation);
+    } catch (err) {
+      setCommandError(err instanceof Error ? err.message : 'Unable to execute agent command.');
+    } finally {
+      setIsRunningCommand(false);
+    }
   };
 
   const handleUpdateBatchQuantity = (batchId: string, newQty: number) => {
@@ -696,6 +1021,26 @@ export default function App() {
                 scenarioLabel={activeScenario.label}
                 onGenerateBrief={handleRequestAIAnalysis}
                 onAskQuestion={handleAskQuestion}
+              />
+            )}
+
+            {activeTab === 'agent' && (
+              <AgentView
+                agentEnabled={agentEnabled}
+                simulatedDay={simulatedDay}
+                rules={agentRules}
+                logs={agentLogs}
+                medicines={medicinesState}
+                isRunningCommand={isRunningCommand}
+                commandError={commandError}
+                lastCommandNote={lastCommandNote}
+                onToggleAgentMode={handleToggleAgentMode}
+                onAdvanceDays={handleAdvanceDays}
+                onRunRulesNow={handleRunRulesNow}
+                onSendCommand={handleSendAgentCommand}
+                onToggleRule={handleToggleRule}
+                onAddRule={handleAddRule}
+                onDeleteRule={handleDeleteRule}
               />
             )}
           </Suspense>

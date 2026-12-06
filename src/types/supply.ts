@@ -202,13 +202,55 @@ export interface OrderedProcurementRecord {
   updatedAt: string;
 }
 
+export type AgentActionPolicy = 'auto_transfer' | 'auto_order' | 'transfer_then_order';
+
+export interface AgentRule {
+  id: string;
+  label: string;
+  medicineId: string; // 'ALL' or specific medicineId like 'MED-X'
+  triggerDaysLeft: number;
+  policy: AgentActionPolicy;
+  orderQuantityOverride?: number;
+  enabled: boolean;
+}
+
+export interface AgentLogEntry {
+  id: string;
+  timestamp: string;
+  simulatedDay: number;
+  source: 'autopilot' | 'command';
+  actionSummary: string;
+  reason: string;
+}
+
+export interface AgentCommandPlan {
+  explanation: string;
+  newRules: Array<{
+    label: string;
+    medicineId: string;
+    triggerDaysLeft: number;
+    policy: AgentActionPolicy;
+    orderQuantityOverride?: number;
+  }>;
+  immediateActions: Array<{
+    type: 'dispatch_transfer' | 'place_order' | 'advance_days' | 'enable_autopilot' | 'disable_autopilot';
+    medicineId?: string;
+    quantity?: number;
+    days?: number;
+  }>;
+}
+
 export interface PersistedSupplyState {
   schemaVersion: 1;
   scenarioId: string;
+  simulatedDay?: number;
   batches: InventoryBatch[];
   consumption: ConsumptionRecord[];
   medicines: Medicine[];
   resolvedTransfers: Record<string, ResolvedTransferRecord>;
   orderedPOs: Record<string, OrderedProcurementRecord>;
   auditLog: AuditLogEntry[];
+  agentEnabled?: boolean;
+  agentRules?: AgentRule[];
+  agentLogs?: AgentLogEntry[];
 }

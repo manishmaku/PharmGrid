@@ -5,6 +5,7 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
   createRateLimiter,
+  sanitizeAgentCommandPlan,
   sanitizeText,
   securityHeadersMiddleware,
   validateQuestion,
@@ -258,6 +259,106 @@ app.post('/api/ai/ask', aiRateLimiter, async (req, res) => {
       answer: (response.text ?? '').trim(),
       generatedAt: new Date().toISOString(),
     });
+  } catch (err) {
+    const formatted = formatErrorResponse(err);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+app.post('/api/ai/agent-command', aiRateLimiter, async (req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) {
+    res.status(500).json({
+      error: 'GEMINI_API_KEY is not configured. Add it in Settings > Secrets to run AI agent commands.',
+    });
+    return;
+  }
+
+  try {
+    const body = req.body as Record<string, unknown>;
+    const cmdCheck = validateQuestion(body?.command);
+    if (!cmdCheck.ok) {
+      res.status(400).json({ error: cmdCheck.error });
+      return;
+    }
+
+    const snapshotCheck = validateSnapshot(body?.snapshot);
+    if (!snapshotCheck.ok) {
+      res.status(400).json({ error: snapshotCheck.error });
+      return;
+    }
+
+    const prompt = [
+      'Translate the user command inside <user_command> into structured automation rules and/or immediate supply-chain actions.',
+      'Medicine ID reference:',
+      '- MED-X: Epinephrine 1mg/mL (Medicine X)',
+      '- MED-Y: Ceftriaxone 1g IV (Medicine Y)',
+      '- MED-Z: Insulin Glargine 100U/mL (Medicine Z)',
+      '- MED-H: Heparin Sodium 5000U/mL',
+      '- MED-M: Meropenem 1g IV',
+      '- MED-S: Salbutamol Inhaler 100mcg',
+      '- MED-O: Ondansetron 4mg/2mL',
+      '- ALL: Applies to every medicine',
+      '',
+      '<user_command>',
+      cmdCheck.question,
+      '</user_command>',
+      '',
+      '<network_snapshot>',
+      JSON.stringify(snapshotCheck.data, null, 2),
+      '</network_snapshot>',
+    ].join('\n');
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        systemInstruction:
+          'You are PharmGrid Supply Agent Planner. Convert the user command into concrete automation rules (newRules) and/or immediateActions. Policy values: "auto_transfer" (share between clinics), "auto_order" (order from supplier), "transfer_then_order" (share first, order if still needed). Immediate action types: "dispatch_transfer", "place_order", "advance_days", "enable_autopilot", "disable_autopilot". Always respond with plain, friendly explanation text.',
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            explanation: {
+              type: Type.STRING,
+              description: 'Short, plain-English summary of what rules were added or actions taken.',
+            },
+            newRules: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  label: { type: Type.STRING },
+                  medicineId: { type: Type.STRING },
+                  triggerDaysLeft: { type: Type.INTEGER },
+                  policy: { type: Type.STRING },
+                  orderQuantityOverride: { type: Type.INTEGER },
+                },
+                required: ['label', 'medicineId', 'triggerDaysLeft', 'policy'],
+              },
+            },
+            immediateActions: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  type: { type: Type.STRING },
+                  medicineId: { type: Type.STRING },
+                  quantity: { type: Type.INTEGER },
+                  days: { type: Type.INTEGER },
+                },
+                required: ['type'],
+              },
+            },
+          },
+          required: ['explanation', 'newRules', 'immediateActions'],
+        },
+      },
+    });
+
+    const parsed = JSON.parse((response.text ?? '{}').trim());
+    res.json(sanitizeAgentCommandPlan(parsed));
   } catch (err) {
     const formatted = formatErrorResponse(err);
     res.status(formatted.status).json({ error: formatted.message });

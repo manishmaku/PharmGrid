@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import type { Request, Response } from 'express';
 import {
   createRateLimiter,
+  sanitizeAgentCommandPlan,
   sanitizeText,
   securityHeadersMiddleware,
   validateQuestion,
@@ -104,4 +105,35 @@ test('createRateLimiter blocks requests after exceeding threshold', () => {
   assert.equal(statusCode, 429);
   assert.ok(headers['Retry-After']);
   assert.ok(body);
+});
+
+test('sanitizeAgentCommandPlan enforces allowlisted IDs, policies, and safe bounds', () => {
+  const sanitized = sanitizeAgentCommandPlan({
+    explanation: '  Updated rule\x00  ',
+    newRules: [
+      {
+        label: 'Test Rule',
+        medicineId: 'MED-EVIL',
+        triggerDaysLeft: 999,
+        policy: 'delete_all',
+        orderQuantityOverride: 999999,
+      },
+    ],
+    immediateActions: [
+      { type: 'drop_database' },
+      { type: 'advance_days', days: 50 },
+      { type: 'place_order', medicineId: 'MED-H', quantity: 150 },
+    ],
+  });
+
+  assert.equal(sanitized.explanation, 'Updated rule');
+  assert.equal(sanitized.newRules[0].medicineId, 'ALL');
+  assert.equal(sanitized.newRules[0].triggerDaysLeft, 60);
+  assert.equal(sanitized.newRules[0].policy, 'transfer_then_order');
+  assert.equal(sanitized.newRules[0].orderQuantityOverride, 2000);
+  assert.equal(sanitized.immediateActions.length, 2);
+  assert.equal(sanitized.immediateActions[0].type, 'advance_days');
+  assert.equal(sanitized.immediateActions[0].days, 14);
+  assert.equal(sanitized.immediateActions[1].type, 'place_order');
+  assert.equal(sanitized.immediateActions[1].quantity, 150);
 });
