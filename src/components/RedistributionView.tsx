@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { motion, useReducedMotion } from 'motion/react';
 import { ArrowRight, Check, X, Truck } from 'lucide-react';
 import type {
   AuditLogEntry,
@@ -21,8 +22,10 @@ export const RedistributionView: React.FC<RedistributionViewProps> = ({
   onAuthorizeTransfer,
   onDeclineTransfer,
 }) => {
+  const prefersReducedMotion = useReducedMotion();
   const [customQtys, setCustomQtys] = useState<Record<string, number>>({});
   const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [dispatchingId, setDispatchingId] = useState<string | null>(null);
 
   const pendingCount = transfers.filter((t) => t.status === 'proposed').length;
   const approvedCount = transfers.filter((t) => t.status === 'dispatched').length;
@@ -38,6 +41,18 @@ export const RedistributionView: React.FC<RedistributionViewProps> = ({
 
   const activeRoutes = transfers.filter((t) => t.status !== 'declined');
 
+  const handleDispatchWithAnimation = (proposalId: string, qty: number) => {
+    if (prefersReducedMotion) {
+      onAuthorizeTransfer(proposalId, qty);
+      return;
+    }
+    setDispatchingId(proposalId);
+    setTimeout(() => {
+      onAuthorizeTransfer(proposalId, qty);
+      setDispatchingId(null);
+    }, 420);
+  };
+
   return (
     <div className="space-y-6">
       {/* Top Corridor Diagram & Summary Split */}
@@ -49,7 +64,7 @@ export const RedistributionView: React.FC<RedistributionViewProps> = ({
                 Clinic-to-Clinic Transfer Map
               </h1>
               <p className="text-xs text-slate-600 mt-0.5">
-                Hover over a suggested transfer below to highlight its delivery route and travel time.
+                Watch live medicine deliveries move along active corridors. Hover over a transfer below to highlight its route.
               </p>
             </div>
             <span className="text-xs text-slate-600 font-mono tabular-nums">
@@ -61,15 +76,15 @@ export const RedistributionView: React.FC<RedistributionViewProps> = ({
             viewBox="0 0 640 210"
             className="w-full h-auto bg-slate-50 border border-slate-200 rounded-md"
             role="img"
-            aria-label="Map showing distances and transfer routes between Facility A, Facility B, and Facility C"
+            aria-label="Animated map showing distances and moving medicine deliveries between Facility A, Facility B, and Facility C"
           >
             <line x1="110" y1="80" x2="320" y2="150" stroke="#CBD5E1" strokeWidth="1.5" strokeDasharray="4 4" />
             <line x1="320" y1="150" x2="530" y2="75" stroke="#CBD5E1" strokeWidth="1.5" strokeDasharray="4 4" />
             <line x1="110" y1="80" x2="530" y2="75" stroke="#CBD5E1" strokeWidth="1.5" strokeDasharray="4 4" />
 
-            <text x="200" y="132" className="fill-slate-500 text-[10px] font-mono">18 km · 1.2h</text>
-            <text x="418" y="132" className="fill-slate-500 text-[10px] font-mono">26 km · 1.8h</text>
-            <text x="295" y="64" className="fill-slate-500 text-[10px] font-mono">34 km · 2.2h</text>
+            <text x="200" y="132" paintOrder="stroke" stroke="#F8FAFC" strokeWidth="5" className="fill-slate-600 text-[10px] font-mono">18 km · 1.2h</text>
+            <text x="418" y="132" paintOrder="stroke" stroke="#F8FAFC" strokeWidth="5" className="fill-slate-600 text-[10px] font-mono">26 km · 1.8h</text>
+            <text x="295" y="64" paintOrder="stroke" stroke="#F8FAFC" strokeWidth="5" className="fill-slate-600 text-[10px] font-mono">34 km · 2.2h</text>
 
             {activeRoutes.map((route, idx) => {
               const from = coords[route.fromFacilityId];
@@ -79,16 +94,42 @@ export const RedistributionView: React.FC<RedistributionViewProps> = ({
               const isHighlighted = hoveredId === route.id || (hoveredId === null && idx === 0);
               const mx = (from.x + to.x) / 2;
               const my = (from.y + to.y) / 2 - 14 - (idx % 2) * 10;
+              const strokeCol = route.status === 'dispatched' ? '#16A34A' : '#0F766E';
+
+              // Quadratic Bezier midpoint at t=0.5 for smooth courier glide
+              const midX = 0.25 * from.x + 0.5 * mx + 0.25 * to.x;
+              const midY = 0.25 * from.y + 0.5 * my + 0.25 * to.y;
 
               return (
                 <g key={route.id} opacity={hoveredId && !isHighlighted ? 0.25 : 1}>
-                  <path
+                  <motion.path
                     d={`M ${from.x} ${from.y} Q ${mx} ${my} ${to.x} ${to.y}`}
                     fill="none"
-                    stroke={route.status === 'dispatched' ? '#16A34A' : '#0F766E'}
+                    stroke={strokeCol}
                     strokeWidth={isHighlighted ? 2.5 : 1.75}
+                    initial={prefersReducedMotion ? undefined : { pathLength: 0 }}
+                    animate={{ pathLength: 1 }}
+                    transition={{ duration: 0.7, delay: idx * 0.1 }}
                   />
-                  <circle cx={to.x} cy={to.y} r="4" fill="#0F766E" />
+                  {!prefersReducedMotion && (
+                    <motion.circle
+                      r={isHighlighted ? 5.5 : 4}
+                      fill={strokeCol}
+                      stroke="#FFFFFF"
+                      strokeWidth="1.5"
+                      animate={{
+                        cx: [from.x, midX, to.x],
+                        cy: [from.y, midY, to.y],
+                        opacity: [0.3, 1, 0.3],
+                      }}
+                      transition={{
+                        duration: 2.4 + idx * 0.3,
+                        repeat: Infinity,
+                        ease: 'easeInOut',
+                      }}
+                    />
+                  )}
+                  <circle cx={to.x} cy={to.y} r="4" fill={strokeCol} />
                 </g>
               );
             })}
@@ -99,18 +140,18 @@ export const RedistributionView: React.FC<RedistributionViewProps> = ({
               return (
                 <g key={fac.id}>
                   <rect
-                    x={p.x - 68}
-                    y={p.y - 22}
-                    width="136"
-                    height="44"
-                    rx="6"
+                    x={p.x - 78}
+                    y={p.y - 24}
+                    width="156"
+                    height="48"
+                    rx="7"
                     fill="#FFFFFF"
                     stroke="#94A3B8"
                     strokeWidth="1.25"
                   />
                   <text
                     x={p.x}
-                    y={p.y - 3}
+                    y={p.y - 4}
                     textAnchor="middle"
                     className="fill-slate-900 text-[11px] font-semibold"
                   >
@@ -138,23 +179,43 @@ export const RedistributionView: React.FC<RedistributionViewProps> = ({
             </p>
 
             <div className="mt-5 space-y-4 divide-y divide-slate-100">
-              <div className="flex items-baseline justify-between pt-1">
-                <span className="text-xs text-slate-600">Waiting for Approval</span>
-                <span className="text-lg font-semibold font-mono tabular-nums text-teal-800">
-                  {pendingCount}
-                </span>
+              <div className="pt-1 space-y-1.5">
+                <div className="flex items-baseline justify-between">
+                  <span className="text-xs text-slate-600">Waiting for Approval</span>
+                  <span className="text-lg font-semibold font-mono tabular-nums text-teal-800">
+                    {pendingCount}
+                  </span>
+                </div>
+                <div className="h-1 bg-slate-100 rounded-full overflow-hidden">
+                  <motion.div
+                    className="h-full bg-teal-700 origin-left"
+                    animate={{ scaleX: Math.min(1, Math.max(0.1, pendingCount / 5)) }}
+                    transition={{ duration: 0.45 }}
+                  />
+                </div>
               </div>
-              <div className="flex items-baseline justify-between pt-3">
-                <span className="text-xs text-slate-600">Approved &amp; Sent</span>
-                <span className="text-lg font-semibold font-mono tabular-nums text-slate-900">
-                  {approvedCount}
-                </span>
+              <div className="pt-3 space-y-1.5">
+                <div className="flex items-baseline justify-between">
+                  <span className="text-xs text-slate-600">Approved &amp; Sent</span>
+                  <span className="text-lg font-semibold font-mono tabular-nums text-slate-900">
+                    {approvedCount}
+                  </span>
+                </div>
+                <div className="h-1 bg-slate-100 rounded-full overflow-hidden">
+                  <motion.div
+                    className="h-full bg-emerald-600 origin-left"
+                    animate={{ scaleX: Math.min(1, Math.max(0.08, approvedCount / 5)) }}
+                    transition={{ duration: 0.45 }}
+                  />
+                </div>
               </div>
-              <div className="flex items-baseline justify-between pt-3">
-                <span className="text-xs text-slate-600">Units Saved from Expiry</span>
-                <span className="text-lg font-semibold font-mono tabular-nums text-emerald-700">
-                  {totalWasteSaved} units
-                </span>
+              <div className="pt-3">
+                <div className="flex items-baseline justify-between">
+                  <span className="text-xs text-slate-600">Units Saved from Expiry</span>
+                  <span className="text-lg font-semibold font-mono tabular-nums text-emerald-700">
+                    {totalWasteSaved} units
+                  </span>
+                </div>
               </div>
             </div>
           </div>
@@ -184,13 +245,17 @@ export const RedistributionView: React.FC<RedistributionViewProps> = ({
               No transfers are needed right now. All clinics either have enough stock or need a new supplier order.
             </div>
           ) : (
-            transfers.map((proposal) => {
+            transfers.map((proposal, idx) => {
               const qtyValue = customQtys[proposal.id] ?? proposal.recommendedQty;
               const isResolved = proposal.status !== 'proposed';
+              const isDispatching = dispatchingId === proposal.id;
 
               return (
-                <div
+                <motion.div
                   key={proposal.id}
+                  initial={prefersReducedMotion ? false : { opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.25, delay: Math.min(0.25, idx * 0.05) }}
                   onMouseEnter={() => setHoveredId(proposal.id)}
                   onMouseLeave={() => setHoveredId(null)}
                   className="p-6 hover:bg-slate-50/60 transition-colors"
@@ -275,26 +340,40 @@ export const RedistributionView: React.FC<RedistributionViewProps> = ({
                           </div>
 
                           <div className="flex items-center gap-2">
-                            <button
+                            <motion.button
                               type="button"
+                              whileHover={prefersReducedMotion ? undefined : { y: -1 }}
+                              whileTap={prefersReducedMotion ? undefined : { scale: 0.96 }}
                               onClick={() => onDeclineTransfer(proposal.id)}
+                              disabled={isDispatching}
                               className="px-3.5 py-2 border border-slate-300 text-slate-700 text-xs font-medium rounded-md hover:bg-slate-100 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700"
                             >
                               <X className="w-3.5 h-3.5" aria-hidden="true" />
                               Skip
-                            </button>
-                            <button
+                            </motion.button>
+                            <motion.button
                               type="button"
-                              onClick={() => onAuthorizeTransfer(proposal.id, qtyValue)}
-                              className="px-4 py-2 bg-teal-700 text-white text-xs font-medium rounded-md hover:bg-teal-800 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700"
+                              whileHover={prefersReducedMotion ? undefined : { y: -1 }}
+                              whileTap={prefersReducedMotion ? undefined : { scale: 0.96 }}
+                              onClick={() => handleDispatchWithAnimation(proposal.id, qtyValue)}
+                              disabled={isDispatching}
+                              className="px-4 py-2 bg-teal-700 text-white text-xs font-medium rounded-md hover:bg-teal-800 disabled:opacity-70 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700"
                             >
-                              <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                              Approve &amp; Send
-                            </button>
+                              {isDispatching ? (
+                                <Truck className="w-3.5 h-3.5 animate-pulse" aria-hidden="true" />
+                              ) : (
+                                <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                              )}
+                              {isDispatching ? 'Sending...' : 'Approve & Send'}
+                            </motion.button>
                           </div>
                         </>
                       ) : (
-                        <div className="text-right">
+                        <motion.div
+                          initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.95 }}
+                          animate={{ opacity: 1, scale: 1 }}
+                          className="text-right"
+                        >
                           <div
                             className={`text-xs font-semibold ${
                               proposal.status === 'dispatched' ? 'text-emerald-700' : 'text-slate-600'
@@ -309,11 +388,11 @@ export const RedistributionView: React.FC<RedistributionViewProps> = ({
                               {proposal.authorizedBy} · {proposal.updatedAt}
                             </div>
                           )}
-                        </div>
+                        </motion.div>
                       )}
                     </div>
                   </div>
-                </div>
+                </motion.div>
               );
             })
           )}

@@ -18,6 +18,12 @@ import {
   generateTransferProposals,
 } from './supplyEngine';
 
+let agentSeqCounter = 0;
+function nextAgentStepId(prefix: string): string {
+  agentSeqCounter += 1;
+  return `${prefix}-${Date.now()}-${agentSeqCounter}`;
+}
+
 export function createDefaultAgentRules(): AgentRule[] {
   return [
     {
@@ -173,7 +179,7 @@ export function evaluateAgentAutomation(params: {
       workingBatches,
       proposal,
       proposal.recommendedQty,
-      `auto-${Date.now()}-${stepSeq}`,
+      nextAgentStepId(`auto-${stepSeq}`),
     );
 
     if (movedQty > 0) {
@@ -186,7 +192,7 @@ export function evaluateAgentAutomation(params: {
         updatedAt: nowTime,
       };
       newLogs.push({
-        id: `AGL-${Date.now()}-${stepSeq}`,
+        id: nextAgentStepId('AGL'),
         timestamp: nowTime,
         simulatedDay,
         source: 'autopilot',
@@ -241,8 +247,12 @@ export function evaluateAgentAutomation(params: {
 
     if (!matchingOrderRule) continue;
 
-    // For transfer_then_order, only place supplier order if no active transfer already rescued the lowest clinic
-    if (matchingOrderRule.policy === 'transfer_then_order' && lowestCellDays > matchingOrderRule.triggerDaysLeft) {
+    // For transfer_then_order, only place supplier order if lowest clinic or network total remains below threshold
+    if (
+      matchingOrderRule.policy === 'transfer_then_order' &&
+      lowestCellDays > matchingOrderRule.triggerDaysLeft &&
+      networkDays > matchingOrderRule.triggerDaysLeft
+    ) {
       continue;
     }
 
@@ -260,7 +270,7 @@ export function evaluateAgentAutomation(params: {
     };
 
     newLogs.push({
-      id: `AGL-${Date.now()}-${stepSeq}`,
+      id: nextAgentStepId('AGL'),
       timestamp: nowTime,
       simulatedDay,
       source: 'autopilot',

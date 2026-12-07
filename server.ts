@@ -6,6 +6,7 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
   createRateLimiter,
   sanitizeAgentCommandPlan,
+  sanitizeDecisionBrief,
   sanitizeText,
   securityHeadersMiddleware,
   validateQuestion,
@@ -200,7 +201,7 @@ app.post('/api/ai/decision-brief', aiRateLimiter, async (req, res) => {
     const rawText = (response.text ?? '{}').trim();
     const parsed = JSON.parse(rawText);
     res.json({
-      ...parsed,
+      ...sanitizeDecisionBrief(parsed),
       generatedAt: new Date().toISOString(),
     });
   } catch (err) {

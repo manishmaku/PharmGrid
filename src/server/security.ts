@@ -262,3 +262,36 @@ export function sanitizeAgentCommandPlan(raw: unknown) {
 
   return { explanation, newRules, immediateActions };
 }
+
+const ALLOWED_PRIORITIES = new Set(['Critical', 'High', 'Moderate']);
+
+export function sanitizeDecisionBrief(raw: unknown) {
+  const obj = isPlainObject(raw) ? raw : {};
+  const rawCauses = Array.isArray(obj.rootCauseAnalysis) ? obj.rootCauseAnalysis.slice(0, 8) : [];
+
+  const rootCauseAnalysis = rawCauses.filter(isPlainObject).map((item) => ({
+    medicineName: sanitizeText(item.medicineName, 120) || 'Essential Medicine',
+    affectedFacilities: Array.isArray(item.affectedFacilities)
+      ? item.affectedFacilities
+          .slice(0, 10)
+          .map((f) => sanitizeText(f, 80))
+          .filter(Boolean)
+      : [],
+    whyShortageOccurs: sanitizeText(item.whyShortageOccurs, 400) || 'Daily usage exceeds remaining shelf stock.',
+    recommendedAction: sanitizeText(item.recommendedAction, 400) || 'Review transfer or supplier order.',
+    riskReductionImpact: sanitizeText(item.riskReductionImpact, 240) || 'Prevents near-term stockout risk.',
+    priority: (typeof item.priority === 'string' && ALLOWED_PRIORITIES.has(item.priority)
+      ? item.priority
+      : 'Moderate') as 'Critical' | 'High' | 'Moderate',
+  }));
+
+  return {
+    headline: sanitizeText(obj.headline, 240) || 'Supply intelligence briefing ready.',
+    executiveSummary: sanitizeText(obj.executiveSummary, 800) || 'Review critical clinics and expiring batches below.',
+    rootCauseAnalysis,
+    redistributionGuidance: sanitizeText(obj.redistributionGuidance, 600) || 'Prioritize oldest-expiry clinic transfers.',
+    procurementGuidance: sanitizeText(obj.procurementGuidance, 600) || 'Order medicines without internal surplus.',
+    confidenceNotes: sanitizeText(obj.confidenceNotes, 400) || 'Monitor 14-day consumption trends and lead times.',
+  };
+}
+

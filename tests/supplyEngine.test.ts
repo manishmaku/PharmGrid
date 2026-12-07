@@ -135,3 +135,18 @@ test('Intelligent Procurement triggers urgent orders where no internal surplus e
   assert.ok(summary.criticalStockoutsCount >= 3);
   assert.ok(summary.activeTransferProposals >= 3);
 });
+
+test('applyTransferToBatches clamps safely when requested quantity exceeds available donor stock', () => {
+  const batches = createInitialBatches();
+  const { updatedBatches, movedQty } = applyTransferToBatches(
+    batches,
+    { fromFacilityId: 'FAC-A', toFacilityId: 'FAC-B', medicineId: 'MED-X' },
+    999,
+    'clamp-test',
+  );
+
+  // Facility A only has 5 units of MED-X, so movedQty must clamp to 5 and never go negative
+  assert.equal(movedQty, 5);
+  assert.ok(updatedBatches.every((b) => b.quantity >= 0));
+});
+

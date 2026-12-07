@@ -45,18 +45,77 @@ export function loadSupplyState(): PersistedSupplyState {
       return createDefaultSupplyState();
     }
 
+    const validBatches = parsed.batches.filter(
+      (b) =>
+        b &&
+        typeof b === 'object' &&
+        typeof b.id === 'string' &&
+        typeof b.facilityId === 'string' &&
+        typeof b.medicineId === 'string' &&
+        typeof b.quantity === 'number' &&
+        Number.isFinite(b.quantity) &&
+        b.quantity >= 0 &&
+        typeof b.daysUntilExpiry === 'number' &&
+        Number.isFinite(b.daysUntilExpiry),
+    );
+
+    const validConsumption = parsed.consumption.filter(
+      (c) =>
+        c &&
+        typeof c === 'object' &&
+        typeof c.facilityId === 'string' &&
+        typeof c.medicineId === 'string' &&
+        typeof c.dailyBurnRate === 'number' &&
+        Number.isFinite(c.dailyBurnRate) &&
+        c.dailyBurnRate > 0,
+    );
+
+    const validMedicines = parsed.medicines.filter(
+      (m) =>
+        m &&
+        typeof m === 'object' &&
+        typeof m.id === 'string' &&
+        typeof m.name === 'string' &&
+        typeof m.leadTimeDays === 'number' &&
+        Number.isFinite(m.leadTimeDays),
+    );
+
+    if (validBatches.length === 0 || validConsumption.length === 0 || validMedicines.length === 0) {
+      return createDefaultSupplyState();
+    }
+
+    const validRules = Array.isArray(parsed.agentRules)
+      ? parsed.agentRules.filter(
+          (r) =>
+            r &&
+            typeof r === 'object' &&
+            typeof r.id === 'string' &&
+            typeof r.label === 'string' &&
+            typeof r.triggerDaysLeft === 'number',
+        )
+      : createDefaultAgentRules();
+
     return {
       schemaVersion: 1,
       scenarioId: parsed.scenarioId,
-      simulatedDay: typeof parsed.simulatedDay === 'number' ? parsed.simulatedDay : 0,
-      batches: parsed.batches,
-      consumption: parsed.consumption,
-      medicines: parsed.medicines,
-      resolvedTransfers: parsed.resolvedTransfers ?? {},
-      orderedPOs: parsed.orderedPOs ?? {},
+      simulatedDay:
+        typeof parsed.simulatedDay === 'number' && Number.isFinite(parsed.simulatedDay) && parsed.simulatedDay >= 0
+          ? parsed.simulatedDay
+          : 0,
+      batches: validBatches,
+      consumption: validConsumption,
+      medicines: validMedicines,
+      resolvedTransfers:
+        parsed.resolvedTransfers && typeof parsed.resolvedTransfers === 'object' && !Array.isArray(parsed.resolvedTransfers)
+          ? parsed.resolvedTransfers
+          : {},
+      orderedPOs:
+        parsed.orderedPOs && typeof parsed.orderedPOs === 'object' && !Array.isArray(parsed.orderedPOs)
+          ? parsed.orderedPOs
+          : {},
       auditLog: Array.isArray(parsed.auditLog) ? parsed.auditLog : [],
       agentEnabled: Boolean(parsed.agentEnabled),
-      agentRules: Array.isArray(parsed.agentRules) ? parsed.agentRules : createDefaultAgentRules(),
+      agentRules: validRules,
       agentLogs: Array.isArray(parsed.agentLogs) ? parsed.agentLogs : [],
     };
   } catch {

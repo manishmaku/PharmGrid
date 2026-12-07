@@ -88,3 +88,36 @@ test('evaluateAgentAutomation triggers custom order rule when stock drops after 
   assert.ok(result.newOrderedPOs['PO-MED-H']);
   assert.equal(result.newOrderedPOs['PO-MED-H'].qty, 180);
 });
+
+test('evaluateAgentAutomation guarantees strictly unique log IDs across back-to-back runs', () => {
+  const batches = createInitialBatches();
+  const consumption = createInitialConsumption();
+  const rules = createDefaultAgentRules();
+
+  const run1 = evaluateAgentAutomation({
+    facilities: FACILITIES,
+    medicines: MEDICINES,
+    batches,
+    consumption,
+    rules,
+    existingResolvedTransfers: {},
+    existingOrderedPOs: {},
+    simulatedDay: 0,
+  });
+
+  const advanced = advanceInventoryByDays(run1.updatedBatches, consumption, FACILITIES, MEDICINES, 5);
+  const run2 = evaluateAgentAutomation({
+    facilities: FACILITIES,
+    medicines: MEDICINES,
+    batches: advanced,
+    consumption,
+    rules,
+    existingResolvedTransfers: run1.newResolvedTransfers,
+    existingOrderedPOs: run1.newOrderedPOs,
+    simulatedDay: 5,
+  });
+
+  const allIds = [...run1.newLogs, ...run2.newLogs].map((l) => l.id);
+  assert.equal(new Set(allIds).size, allIds.length);
+});
+

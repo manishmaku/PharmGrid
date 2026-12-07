@@ -4,6 +4,7 @@ import type { Request, Response } from 'express';
 import {
   createRateLimiter,
   sanitizeAgentCommandPlan,
+  sanitizeDecisionBrief,
   sanitizeText,
   securityHeadersMiddleware,
   validateQuestion,
@@ -137,3 +138,26 @@ test('sanitizeAgentCommandPlan enforces allowlisted IDs, policies, and safe boun
   assert.equal(sanitized.immediateActions[1].type, 'place_order');
   assert.equal(sanitized.immediateActions[1].quantity, 150);
 });
+
+test('sanitizeDecisionBrief validates rootCauseAnalysis priorities and strips control characters', () => {
+  const clean = sanitizeDecisionBrief({
+    headline: '  Urgent\x00 transfer needed  ',
+    executiveSummary: 'Facility A needs Epinephrine.',
+    rootCauseAnalysis: [
+      {
+        medicineName: 'Epinephrine\x07',
+        affectedFacilities: ['Facility A', 'Facility B'],
+        whyShortageOccurs: 'Only 5 units left.',
+        recommendedAction: 'Move 30 units from Facility B.',
+        riskReductionImpact: 'Extends supply to 28 days.',
+        priority: 'SuperInvalidPriority',
+      },
+    ],
+  });
+
+  assert.equal(clean.headline, 'Urgent transfer needed');
+  assert.equal(clean.rootCauseAnalysis.length, 1);
+  assert.equal(clean.rootCauseAnalysis[0].medicineName, 'Epinephrine');
+  assert.equal(clean.rootCauseAnalysis[0].priority, 'Moderate');
+});
+

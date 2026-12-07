@@ -1,4 +1,5 @@
 import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import { motion, useReducedMotion } from 'motion/react';
 import {
   Activity,
   CalendarClock,
@@ -7,8 +8,6 @@ import {
   BrainCircuit,
   Bot,
   RotateCcw,
-  Menu,
-  X,
 } from 'lucide-react';
 import {
   FACILITIES,
@@ -46,6 +45,7 @@ import type {
   ResolvedTransferRecord,
 } from './types/supply';
 import { OverviewView } from './components/OverviewView';
+import { RestockSplash } from './components/RestockSplash';
 
 // Lazy-load secondary views so low-spec devices render the initial overview faster
 const ExpiryView = lazy(() =>
@@ -78,11 +78,18 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ 
   { id: 'agent', label: 'Supply Agent', icon: Bot },
 ];
 
+let uiIdSeq = 0;
+function nextUiId(prefix: string): string {
+  uiIdSeq += 1;
+  return `${prefix}-${Date.now()}-${uiIdSeq}`;
+}
+
 export default function App() {
+  const prefersReducedMotion = useReducedMotion();
   const initial = useMemo(() => loadSupplyState(), []);
 
+  const [showSplash, setShowSplash] = useState(true);
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
-  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [scenarioId, setScenarioId] = useState<string>(initial.scenarioId);
   const [simulatedDay, setSimulatedDay] = useState<number>(initial.simulatedDay ?? 0);
@@ -148,16 +155,6 @@ export default function App() {
     agentLogs,
   ]);
 
-  // Close mobile nav on Escape key
-  useEffect(() => {
-    if (!mobileNavOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMobileNavOpen(false);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [mobileNavOpen]);
-
   // Computed Supply Intelligence
   const forecasts = useMemo(
     () => computeCellForecasts(FACILITIES, medicinesState, batches, consumption),
@@ -183,7 +180,6 @@ export default function App() {
       };
     });
 
-    // Preserve completed/skipped transfers cleanly from stored snapshot (no brittle ID parsing)
     for (const [id, record] of Object.entries(resolvedTransfers)) {
       if (!merged.some((m) => m.id === id)) {
         merged.push({
@@ -223,6 +219,11 @@ export default function App() {
 
   const activeScenario = SCENARIO_PRESETS.find((s) => s.id === scenarioId) ?? SCENARIO_PRESETS[0];
 
+  const switchTab = (tab: NavTab) => {
+    setActiveTab(tab);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   const applyScenarioPreset = (newScenarioId: string) => {
     setScenarioId(newScenarioId);
     const freshBatches = createInitialBatches();
@@ -255,6 +256,9 @@ export default function App() {
       clearSupplyState();
       setConsumption(freshCons);
       setMedicinesState(MEDICINES);
+      setAgentEnabled(false);
+      setAgentRules(createDefaultAgentRules());
+      setAuditLog([]);
     }
 
     setBatches(freshBatches);
@@ -381,7 +385,7 @@ export default function App() {
 
   const handleAddRule = (rule: Omit<AgentRule, 'id'>) => {
     setAgentRules((prev) => [
-      { ...rule, id: `RULE-${Date.now()}` },
+      { ...rule, id: nextUiId('RULE') },
       ...prev,
     ]);
     setStatusMessage(`Added rule: ${rule.label}`);
@@ -389,6 +393,7 @@ export default function App() {
 
   const handleDeleteRule = (ruleId: string) => {
     setAgentRules((prev) => prev.filter((r) => r.id !== ruleId));
+    setStatusMessage('Removed automation rule.');
   };
 
   const handleSendAgentCommand = async (command: string) => {
@@ -413,8 +418,8 @@ export default function App() {
 
       let workingRules = [...agentRules];
       if (plan.newRules.length > 0) {
-        const added: AgentRule[] = plan.newRules.map((nr, idx) => ({
-          id: `RULE-AI-${Date.now()}-${idx}`,
+        const added: AgentRule[] = plan.newRules.map((nr) => ({
+          id: nextUiId('RULE-AI'),
           label: nr.label,
           medicineId: nr.medicineId,
           triggerDaysLeft: nr.triggerDaysLeft,
@@ -449,7 +454,7 @@ export default function App() {
             days,
           );
           commandLogs.push({
-            id: `AGL-CMD-${Date.now()}-${commandLogs.length}`,
+            id: nextUiId('AGL-CMD'),
             timestamp: nowTime,
             simulatedDay: nextDay,
             source: 'command',
@@ -475,7 +480,7 @@ export default function App() {
               workingBatches,
               prop,
               qty,
-              `cmd-${Date.now()}-${commandLogs.length}`,
+              nextUiId('cmd'),
             );
             if (movedQty > 0) {
               workingBatches = updatedBatches;
@@ -487,7 +492,7 @@ export default function App() {
                 updatedAt: nowTime,
               };
               commandLogs.push({
-                id: `AGL-CMD-${Date.now()}-${commandLogs.length}`,
+                id: nextUiId('AGL-CMD'),
                 timestamp: nowTime,
                 simulatedDay: nextDay,
                 source: 'command',
@@ -511,7 +516,7 @@ export default function App() {
               updatedAt: nowTime,
             };
             commandLogs.push({
-              id: `AGL-CMD-${Date.now()}-${commandLogs.length}`,
+              id: nextUiId('AGL-CMD'),
               timestamp: nowTime,
               simulatedDay: nextDay,
               source: 'command',
@@ -578,18 +583,19 @@ export default function App() {
     if (!proposal || proposal.status !== 'proposed') return;
 
     const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    const actor = 'Dr. Elena Rostova, PharmD';
-    const uniqueSuffix = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const actor = 'Duty Pharmacist';
+    const uniqueSuffix = nextUiId('trf');
 
-    let actualMoved = 0;
-    setBatches((prev) => {
-      const result = applyTransferToBatches(prev, proposal, finalQty, uniqueSuffix);
-      actualMoved = result.movedQty;
-      return result.updatedBatches;
-    });
+    // Synchronous atomic transfer prevents React batching mismatch
+    const { updatedBatches, movedQty } = applyTransferToBatches(
+      batches,
+      proposal,
+      finalQty,
+      uniqueSuffix,
+    );
+    if (movedQty <= 0) return;
 
-    const movedQty = actualMoved > 0 ? actualMoved : finalQty;
-
+    setBatches(updatedBatches);
     setResolvedTransfers((prev) => ({
       ...prev,
       [proposalId]: {
@@ -604,7 +610,7 @@ export default function App() {
     const logText = `Sent ${movedQty} ${proposal.unit} of ${proposal.medicineName} from ${proposal.fromFacilityCode} to ${proposal.toFacilityCode}.`;
     setAuditLog((prev) => [
       {
-        id: `AUD-${uniqueSuffix}`,
+        id: nextUiId('AUD'),
         timestamp: nowTime,
         actor,
         actionType: 'transfer_approved',
@@ -619,7 +625,7 @@ export default function App() {
     const proposal = transfers.find((t) => t.id === proposalId);
     if (!proposal) return;
     const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    const actor = 'Dr. Elena Rostova, PharmD';
+    const actor = 'Duty Pharmacist';
 
     setResolvedTransfers((prev) => ({
       ...prev,
@@ -635,7 +641,7 @@ export default function App() {
     const logText = `Skipped transfer ${proposal.id} (${proposal.medicineName}: ${proposal.fromFacilityCode} → ${proposal.toFacilityCode}).`;
     setAuditLog((prev) => [
       {
-        id: `AUD-${Date.now()}`,
+        id: nextUiId('AUD'),
         timestamp: nowTime,
         actor,
         actionType: 'transfer_declined',
@@ -660,7 +666,7 @@ export default function App() {
     const logText = `Placed supplier order ${po.id} for ${orderQty} ${po.unit} of ${po.medicineName} (${po.leadTimeDays}d delivery).`;
     setAuditLog((prev) => [
       {
-        id: `AUD-${Date.now()}`,
+        id: nextUiId('AUD'),
         timestamp: nowTime,
         actor,
         actionType: 'procurement_approved',
@@ -719,7 +725,7 @@ export default function App() {
   });
 
   const handleRequestAIAnalysis = async () => {
-    setActiveTab('ai');
+    switchTab('ai');
     setIsLoadingBrief(true);
     setBriefError(null);
     try {
@@ -777,10 +783,14 @@ export default function App() {
     ? transfers.filter((t) => t.medicineId === inspectedCell.medicineId)
     : [];
 
-  const activeNavLabel = NAV_ITEMS.find((n) => n.id === activeTab)?.label ?? 'Stock Overview';
-
   return (
-    <div className="min-h-screen flex bg-slate-50 text-slate-900">
+    <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
+      <RestockSplash
+        visible={showSplash}
+        summary={summary}
+        onFinish={() => setShowSplash(false)}
+      />
+
       <a
         href="#main-content"
         className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:px-4 focus:py-2 focus:bg-teal-700 focus:text-white focus:rounded-md focus:text-xs focus:font-medium"
@@ -793,143 +803,29 @@ export default function App() {
         {statusMessage}
       </div>
 
-      {/* Desktop Left Sidebar */}
-      <aside className="hidden lg:flex lg:w-64 lg:flex-col bg-white border-r border-slate-200 shrink-0">
-        <div className="h-16 px-6 flex items-center border-b border-slate-200">
-          <span className="text-lg font-bold tracking-tight text-slate-900 font-display whitespace-nowrap">
-            PharmGrid
-          </span>
-        </div>
-
-        <nav className="flex-1 px-3 py-5 space-y-1" aria-label="Workspace navigation">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            const badgeCount =
-              item.id === 'redistribution'
-                ? summary.activeTransferProposals
-                : item.id === 'procurement'
-                  ? summary.procurementAlertsCount
-                  : null;
-
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                aria-current={active ? 'page' : undefined}
-                className={`w-full flex items-center justify-between px-3 py-2.5 text-sm font-medium rounded-md transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 ${
-                  active
-                    ? 'bg-slate-100 text-slate-900'
-                    : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
-                }`}
-              >
-                <span className="inline-flex items-center gap-2.5 whitespace-nowrap">
-                  <Icon className={`w-4 h-4 ${active ? 'text-teal-700' : 'text-slate-500'}`} aria-hidden="true" />
-                  {item.label}
-                </span>
-                {badgeCount !== null && badgeCount > 0 && (
-                  <span className="text-xs font-mono tabular-nums text-teal-800 font-semibold">
-                    {badgeCount}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </nav>
-
-        <div className="p-4 border-t border-slate-200 space-y-2.5">
-          <div className="text-xs font-semibold text-slate-700">Connected Clinics</div>
-          <div className="space-y-2">
-            {FACILITIES.map((fac) => (
-              <div key={fac.id} className="text-xs">
-                <div className="font-medium text-slate-800">{fac.code}</div>
-                <div className="text-[11px] text-slate-500 truncate">
-                  {fac.name} · {fac.beds} beds
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      </aside>
-
-      {/* Mobile Navigation Drawer */}
-      {mobileNavOpen && (
-        <div
-          className="fixed inset-0 z-50 lg:hidden flex bg-slate-900/35"
-          onClick={() => setMobileNavOpen(false)}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="Navigation menu"
-            className="w-64 bg-white h-full border-r border-slate-200 p-4 flex flex-col"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between pb-4 border-b border-slate-200">
-              <span className="text-lg font-bold text-slate-900 font-display">PharmGrid</span>
-              <button
-                type="button"
-                onClick={() => setMobileNavOpen(false)}
-                className="p-2 text-slate-600 hover:text-slate-900 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700"
-                aria-label="Close navigation menu"
-              >
-                <X className="w-4 h-4" aria-hidden="true" />
-              </button>
-            </div>
-            <nav className="mt-4 space-y-1" aria-label="Mobile workspace navigation">
-              {NAV_ITEMS.map((item) => {
-                const Icon = item.icon;
-                const active = activeTab === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    aria-current={active ? 'page' : undefined}
-                    onClick={() => {
-                      setActiveTab(item.id);
-                      setMobileNavOpen(false);
-                    }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-sm font-medium rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 ${
-                      active ? 'bg-slate-100 text-slate-900' : 'text-slate-600'
-                    }`}
-                  >
-                    <Icon className="w-4 h-4" aria-hidden="true" />
-                    {item.label}
-                  </button>
-                );
-              })}
-            </nav>
-          </div>
-        </div>
-      )}
-
-      {/* Main Content Shell */}
-      <div className="flex-1 flex flex-col min-w-0">
-        {/* Top Workspace Header */}
-        <header className="h-16 bg-white border-b border-slate-200 px-6 flex items-center justify-between gap-4 shrink-0">
+      {/* Sticky Top Header + Easily Accessible Horizontal Navigation Tabs */}
+      <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-xs border-b border-slate-200">
+        {/* Top Row: Brand & Global Controls */}
+        <div className="max-w-[1320px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
-              onClick={() => setMobileNavOpen(true)}
-              className="lg:hidden p-2 text-slate-600 hover:text-slate-900 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700"
-              aria-label="Open navigation menu"
+              onClick={() => switchTab('overview')}
+              className="text-lg font-bold tracking-tight text-slate-900 font-display whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 rounded"
             >
-              <Menu className="w-5 h-5" aria-hidden="true" />
+              PharmGrid
             </button>
-            <div className="text-sm text-slate-600 truncate flex items-center gap-2">
-              <span className="hidden sm:inline">Hospital Network</span>
-              <span className="hidden sm:inline" aria-hidden="true">/</span>
-              <span className="font-semibold text-slate-900 truncate">{activeNavLabel}</span>
-            </div>
+            <span className="hidden md:inline text-xs text-slate-500 truncate">
+              3 Clinics · {summary.totalNetworkUnits.toLocaleString()} units in stock
+            </span>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
             <select
               aria-label="Test scenario"
               value={scenarioId}
               onChange={(e) => applyScenarioPreset(e.target.value)}
-              className="text-xs font-medium bg-white border border-slate-300 rounded-md px-3 py-2 text-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-700 cursor-pointer"
+              className="text-xs font-medium bg-white border border-slate-300 rounded-md px-2.5 py-1.5 text-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-700 cursor-pointer max-w-[180px] sm:max-w-none"
             >
               {SCENARIO_PRESETS.map((s) => (
                 <option key={s.id} value={s.id}>
@@ -938,114 +834,178 @@ export default function App() {
               ))}
             </select>
 
-            <button
+            <motion.button
               type="button"
+              whileHover={prefersReducedMotion ? undefined : { y: -1 }}
+              whileTap={prefersReducedMotion ? undefined : { scale: 0.96 }}
               onClick={() => applyScenarioPreset('baseline')}
               title="Reset all simulated clinic data to the starting sample"
-              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 text-slate-700 text-xs font-medium rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700"
+              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 text-slate-700 text-xs font-medium rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700"
             >
               <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
               Reset
-            </button>
+            </motion.button>
 
-            <button
+            <motion.button
               type="button"
+              whileHover={prefersReducedMotion ? undefined : { y: -1 }}
+              whileTap={prefersReducedMotion ? undefined : { scale: 0.96 }}
               onClick={handleRequestAIAnalysis}
               disabled={isLoadingBrief}
-              className="px-4 py-2 bg-teal-700 text-white text-xs font-medium rounded-md hover:bg-teal-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700"
+              className="px-3.5 py-1.5 bg-teal-700 text-white text-xs font-medium rounded-md hover:bg-teal-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700"
             >
               {isLoadingBrief ? 'Analyzing...' : 'Ask AI'}
-            </button>
+            </motion.button>
           </div>
-        </header>
+        </div>
 
-        {/* Main Viewport */}
-        <main id="main-content" className="flex-1 p-6 max-w-[1320px] w-full mx-auto">
-          {activeTab === 'overview' && (
-            <OverviewView
-              facilities={FACILITIES}
-              medicines={medicinesState}
-              forecasts={forecasts}
+        {/* Bottom Row: Sticky Easy-Accessible Horizontal Tab Bar (Always visible on desktop & mobile) */}
+        <div className="border-t border-slate-100 bg-white">
+          <nav
+            className="max-w-[1320px] mx-auto px-4 sm:px-6 flex items-center gap-1 sm:gap-2 overflow-x-auto"
+            role="tablist"
+            aria-label="Workspace tabs"
+          >
+            {NAV_ITEMS.map((item) => {
+              const Icon = item.icon;
+              const active = activeTab === item.id;
+              const badgeCount =
+                item.id === 'redistribution'
+                  ? summary.activeTransferProposals
+                  : item.id === 'procurement'
+                    ? summary.procurementAlertsCount
+                    : null;
+
+              return (
+                <motion.button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  whileTap={prefersReducedMotion ? undefined : { scale: 0.97 }}
+                  onClick={() => switchTab(item.id)}
+                  className={`relative inline-flex items-center gap-2 px-3 py-2.5 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 ${
+                    active
+                      ? 'text-teal-900 bg-teal-50/40'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                  }`}
+                >
+                  <Icon
+                    className={`w-4 h-4 ${active ? 'text-teal-700' : 'text-slate-500'}`}
+                    aria-hidden="true"
+                  />
+                  <span>{item.label}</span>
+                  {badgeCount !== null && badgeCount > 0 && (
+                    <span className="text-[11px] font-mono tabular-nums text-teal-800 font-semibold">
+                      ({badgeCount})
+                    </span>
+                  )}
+                  {item.id === 'agent' && agentEnabled && (
+                    <span className="text-[10px] font-semibold text-teal-700">
+                      · Auto
+                    </span>
+                  )}
+                  {active && (
+                    <motion.div
+                      layoutId="active-workspace-tab"
+                      transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                      className="absolute bottom-0 left-0 right-0 h-0.5 bg-teal-700"
+                    />
+                  )}
+                </motion.button>
+              );
+            })}
+          </nav>
+        </div>
+      </header>
+
+      {/* Main Content Viewport */}
+      <main id="main-content" className="flex-1 p-4 sm:p-6 max-w-[1320px] w-full mx-auto">
+        {activeTab === 'overview' && (
+          <OverviewView
+            facilities={FACILITIES}
+            medicines={medicinesState}
+            forecasts={forecasts}
+            transfers={transfers}
+            procurement={procurement}
+            summary={summary}
+            aiBrief={aiBrief}
+            agentEnabled={agentEnabled}
+            onInspectCell={(facilityId, medicineId) =>
+              setInspectedCell({ facilityId, medicineId })
+            }
+            onGoToTab={(tab) => switchTab(tab)}
+            onRequestAIAnalysis={handleRequestAIAnalysis}
+          />
+        )}
+
+        <Suspense
+          fallback={
+            <div className="bg-white border border-slate-200 rounded-lg p-6 text-sm text-slate-600">
+              Loading view...
+            </div>
+          }
+        >
+          {activeTab === 'expiry' && (
+            <ExpiryView
+              expiryRisks={expiryRisks}
               transfers={transfers}
-              procurement={procurement}
-              summary={summary}
-              aiBrief={aiBrief}
+              onGoToRedistribution={() => switchTab('redistribution')}
               onInspectCell={(facilityId, medicineId) =>
                 setInspectedCell({ facilityId, medicineId })
               }
-              onGoToTab={(tab) => setActiveTab(tab)}
-              onRequestAIAnalysis={handleRequestAIAnalysis}
             />
           )}
 
-          <Suspense
-            fallback={
-              <div className="bg-white border border-slate-200 rounded-lg p-6 text-sm text-slate-600">
-                Loading view...
-              </div>
-            }
-          >
-            {activeTab === 'expiry' && (
-              <ExpiryView
-                expiryRisks={expiryRisks}
-                transfers={transfers}
-                onGoToRedistribution={() => setActiveTab('redistribution')}
-                onInspectCell={(facilityId, medicineId) =>
-                  setInspectedCell({ facilityId, medicineId })
-                }
-              />
-            )}
+          {activeTab === 'redistribution' && (
+            <RedistributionView
+              facilities={FACILITIES}
+              transfers={transfers}
+              auditLog={auditLog}
+              onAuthorizeTransfer={handleAuthorizeTransfer}
+              onDeclineTransfer={handleDeclineTransfer}
+            />
+          )}
 
-            {activeTab === 'redistribution' && (
-              <RedistributionView
-                facilities={FACILITIES}
-                transfers={transfers}
-                auditLog={auditLog}
-                onAuthorizeTransfer={handleAuthorizeTransfer}
-                onDeclineTransfer={handleDeclineTransfer}
-              />
-            )}
+          {activeTab === 'procurement' && (
+            <ProcurementView
+              procurement={procurement}
+              onApproveOrder={handleApproveOrder}
+            />
+          )}
 
-            {activeTab === 'procurement' && (
-              <ProcurementView
-                procurement={procurement}
-                onApproveOrder={handleApproveOrder}
-              />
-            )}
+          {activeTab === 'ai' && (
+            <AIDecisionView
+              brief={aiBrief}
+              isLoadingBrief={isLoadingBrief}
+              briefError={briefError}
+              scenarioLabel={activeScenario.label}
+              onGenerateBrief={handleRequestAIAnalysis}
+              onAskQuestion={handleAskQuestion}
+            />
+          )}
 
-            {activeTab === 'ai' && (
-              <AIDecisionView
-                brief={aiBrief}
-                isLoadingBrief={isLoadingBrief}
-                briefError={briefError}
-                scenarioLabel={activeScenario.label}
-                onGenerateBrief={handleRequestAIAnalysis}
-                onAskQuestion={handleAskQuestion}
-              />
-            )}
-
-            {activeTab === 'agent' && (
-              <AgentView
-                agentEnabled={agentEnabled}
-                simulatedDay={simulatedDay}
-                rules={agentRules}
-                logs={agentLogs}
-                medicines={medicinesState}
-                isRunningCommand={isRunningCommand}
-                commandError={commandError}
-                lastCommandNote={lastCommandNote}
-                onToggleAgentMode={handleToggleAgentMode}
-                onAdvanceDays={handleAdvanceDays}
-                onRunRulesNow={handleRunRulesNow}
-                onSendCommand={handleSendAgentCommand}
-                onToggleRule={handleToggleRule}
-                onAddRule={handleAddRule}
-                onDeleteRule={handleDeleteRule}
-              />
-            )}
-          </Suspense>
-        </main>
-      </div>
+          {activeTab === 'agent' && (
+            <AgentView
+              agentEnabled={agentEnabled}
+              simulatedDay={simulatedDay}
+              rules={agentRules}
+              logs={agentLogs}
+              medicines={medicinesState}
+              isRunningCommand={isRunningCommand}
+              commandError={commandError}
+              lastCommandNote={lastCommandNote}
+              onToggleAgentMode={handleToggleAgentMode}
+              onAdvanceDays={handleAdvanceDays}
+              onRunRulesNow={handleRunRulesNow}
+              onSendCommand={handleSendAgentCommand}
+              onToggleRule={handleToggleRule}
+              onAddRule={handleAddRule}
+              onDeleteRule={handleDeleteRule}
+            />
+          )}
+        </Suspense>
+      </main>
 
       {/* Slide-over Cell Inspector */}
       {inspectedCell && (
@@ -1058,7 +1018,7 @@ export default function App() {
             onClose={() => setInspectedCell(null)}
             onUpdateBatchQuantity={handleUpdateBatchQuantity}
             onUpdateDailyBurn={handleUpdateDailyBurn}
-            onNavigateToRedistribution={() => setActiveTab('redistribution')}
+            onNavigateToRedistribution={() => switchTab('redistribution')}
           />
         </Suspense>
       )}

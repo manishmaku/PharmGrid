@@ -1,14 +1,14 @@
 # Security Summary
 
-**Reviewed Files**: 15
+**Reviewed Files**: 17
 **Issues Resolved**: 3
 
 ### Issues Resolved
 | Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
 |---|---|---|---|---|---|---|
-| Request Size & Payload Validation | `server.ts`, `src/server/security.ts` | 17, 45 | AI endpoints previously accepted up to 2 MB of unvalidated JSON fields inside `snapshot`. | Medium | Fixed | Reduced JSON body limit to 256 KB, added explicit structural validation (`validateSnapshot`), and allowlisted only known numeric/string fields before forwarding to Gemini. |
-| AI Endpoint Rate Limiting & Headers | `server.ts`, `src/server/security.ts` | 29, 130 | `/api/ai/*` routes lacked per-IP rate limiting and defensive HTTP response headers. | Medium | Fixed | Added a 25-requests/minute sliding-window rate limiter, disabled `x-powered-by`, and added `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`, and `Cache-Control: no-store`. |
-| Prompt Boundary & Input Sanitization | `server.ts`, `src/server/security.ts` | 119, 195 | User questions and scenario labels were interpolated directly into prompts without control-character stripping or delimiter isolation. | Medium | Fixed | Added `sanitizeText` and `validateQuestion` (3–500 chars, stripped control characters) and wrapped user input in `<user_question>` and `<network_snapshot>` XML delimiters. |
+| Request Size & Payload Validation | `server.ts`, `src/server/security.ts` | 22, 45 | AI endpoints previously accepted up to 2 MB of unvalidated JSON fields inside `snapshot`. | Medium | Fixed | Reduced JSON body limit to 256 KB, added explicit structural validation (`validateSnapshot`), and allowlisted only known numeric/string fields before forwarding to Gemini. |
+| AI Endpoint Rate Limiting & Headers | `server.ts`, `src/server/security.ts` | 49, 130 | `/api/ai/*` routes lacked per-IP rate limiting and defensive HTTP response headers. | Medium | Fixed | Added a 25-requests/minute sliding-window rate limiter, disabled `x-powered-by`, and added `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`, and `Cache-Control: no-store`. |
+| Prompt & Command Boundary Sanitization | `server.ts`, `src/server/security.ts` | 104, 195 | User questions, agent commands, and scenario labels were interpolated into prompts without control-character stripping or output allowlisting. | Medium | Fixed | Added `sanitizeText`, `validateQuestion`, and `sanitizeAgentCommandPlan` (3–500 chars, stripped control chars, allowlisted medicine IDs and actions) and wrapped user input in `<user_question>`, `<user_command>`, and `<network_snapshot>` XML delimiters. |
 
 ### Safeguards Verified
 | Area | File | How It's Protected |
