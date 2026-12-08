@@ -12,7 +12,43 @@ import {
   getFirestore,
   type Firestore,
 } from 'firebase/firestore';
-import firebaseConfig from '../../firebase-applet-config.json' with { type: 'json' };
+
+export interface FirebaseClientConfig {
+  projectId: string;
+  appId?: string;
+  apiKey: string;
+  authDomain?: string;
+  firestoreDatabaseId: string;
+  storageBucket?: string;
+  messagingSenderId?: string;
+}
+
+declare const __PHARMGRID_FIREBASE_CONFIG__: FirebaseClientConfig | null | undefined;
+
+function readFirebaseClientConfig(): FirebaseClientConfig | null {
+  const buildInjected =
+    typeof __PHARMGRID_FIREBASE_CONFIG__ !== 'undefined' ? __PHARMGRID_FIREBASE_CONFIG__ : null;
+  if (buildInjected?.projectId && buildInjected?.apiKey && buildInjected?.firestoreDatabaseId) {
+    return buildInjected;
+  }
+
+  const metaEnv = (import.meta as { env?: Record<string, string | undefined> }).env;
+  if (!metaEnv) return null;
+  const projectId = metaEnv.VITE_FIREBASE_PROJECT_ID || '';
+  const apiKey = metaEnv.VITE_FIREBASE_API_KEY || '';
+  const firestoreDatabaseId = metaEnv.VITE_FIREBASE_DATABASE_ID || '';
+  if (!projectId || !apiKey || !firestoreDatabaseId) return null;
+
+  return {
+    projectId,
+    apiKey,
+    firestoreDatabaseId,
+    appId: metaEnv.VITE_FIREBASE_APP_ID,
+    authDomain: metaEnv.VITE_FIREBASE_AUTH_DOMAIN,
+    storageBucket: metaEnv.VITE_FIREBASE_STORAGE_BUCKET,
+    messagingSenderId: metaEnv.VITE_FIREBASE_MESSAGING_SENDER_ID,
+  };
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -40,6 +76,8 @@ export interface FirestoreErrorInfo {
   };
 }
 
+const firebaseConfig = readFirebaseClientConfig();
+
 const hasValidConfig = Boolean(
   firebaseConfig &&
     firebaseConfig.projectId &&
@@ -52,7 +90,7 @@ let appInstance: FirebaseApp | null = null;
 let authInstance: Auth | null = null;
 let dbInstance: Firestore | null = null;
 
-if (hasValidConfig) {
+if (hasValidConfig && firebaseConfig) {
   appInstance = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
   authInstance = getAuth(appInstance);
   dbInstance = getFirestore(appInstance, firebaseConfig.firestoreDatabaseId);
