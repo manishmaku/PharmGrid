@@ -148,8 +148,8 @@ export function securityHeadersMiddleware(
 ): void {
   const isProd = process.env.NODE_ENV === 'production';
   const scriptSrc = isProd
-    ? "script-src 'self' https://apis.google.com https://nomadic-baton-rg33w.firebaseapp.com"
-    : "script-src 'self' 'unsafe-inline' https://apis.google.com https://nomadic-baton-rg33w.firebaseapp.com";
+    ? "script-src 'self' https://apis.google.com https://*.firebaseapp.com"
+    : "script-src 'self' 'unsafe-inline' https://apis.google.com https://*.firebaseapp.com";
 
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -161,7 +161,7 @@ export function securityHeadersMiddleware(
   // Iframe-compatible Content Security Policy (permits AI Studio preview & Firebase Auth popup)
   res.setHeader(
     'Content-Security-Policy',
-    `default-src 'self'; ${scriptSrc}; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://lh3.googleusercontent.com; connect-src 'self' ws: wss: https://*.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://www.googleapis.com; frame-src 'self' https://nomadic-baton-rg33w.firebaseapp.com https://*.firebaseapp.com https://accounts.google.com; form-action 'self'; object-src 'none'; base-uri 'self'`,
+    `default-src 'self'; ${scriptSrc}; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://lh3.googleusercontent.com; connect-src 'self' ws: wss: https://*.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://www.googleapis.com; frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; form-action 'self'; object-src 'none'; base-uri 'self'`,
   );
   if (req.path.startsWith('/api/')) {
     res.setHeader('Cache-Control', 'no-store');
