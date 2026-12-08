@@ -28,24 +28,23 @@ declare const __PHARMGRID_FIREBASE_CONFIG__: FirebaseClientConfig | null | undef
 function readFirebaseClientConfig(): FirebaseClientConfig | null {
   const buildInjected =
     typeof __PHARMGRID_FIREBASE_CONFIG__ !== 'undefined' ? __PHARMGRID_FIREBASE_CONFIG__ : null;
-  if (buildInjected?.projectId && buildInjected?.apiKey && buildInjected?.firestoreDatabaseId) {
+  if (buildInjected?.projectId && buildInjected?.apiKey) {
     return buildInjected;
   }
 
   const metaEnv = (import.meta as { env?: Record<string, string | undefined> }).env;
   if (!metaEnv) return null;
-  const projectId = metaEnv.VITE_FIREBASE_PROJECT_ID || '';
-  const apiKey = metaEnv.VITE_FIREBASE_API_KEY || '';
-  const firestoreDatabaseId = metaEnv.VITE_FIREBASE_DATABASE_ID || '';
-  if (!projectId || !apiKey || !firestoreDatabaseId) return null;
+  const projectId = (metaEnv.VITE_FIREBASE_PROJECT_ID || '').trim();
+  const apiKey = (metaEnv.VITE_FIREBASE_API_KEY || '').trim();
+  if (!projectId || !apiKey) return null;
 
   return {
     projectId,
     apiKey,
-    firestoreDatabaseId,
+    firestoreDatabaseId: (metaEnv.VITE_FIREBASE_DATABASE_ID || '(default)').trim(),
     appId: metaEnv.VITE_FIREBASE_APP_ID,
-    authDomain: metaEnv.VITE_FIREBASE_AUTH_DOMAIN,
-    storageBucket: metaEnv.VITE_FIREBASE_STORAGE_BUCKET,
+    authDomain: metaEnv.VITE_FIREBASE_AUTH_DOMAIN || `${projectId}.firebaseapp.com`,
+    storageBucket: metaEnv.VITE_FIREBASE_STORAGE_BUCKET || `${projectId}.firebasestorage.app`,
     messagingSenderId: metaEnv.VITE_FIREBASE_MESSAGING_SENDER_ID,
   };
 }

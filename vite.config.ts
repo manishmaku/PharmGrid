@@ -5,16 +5,19 @@ import path from 'path';
 import {defineConfig, loadEnv} from 'vite';
 
 function resolveFirebaseClientConfig(env: Record<string, string>) {
-  const merged = {
-    projectId: env.VITE_FIREBASE_PROJECT_ID || '',
-    appId: env.VITE_FIREBASE_APP_ID || '',
-    apiKey: env.VITE_FIREBASE_API_KEY || '',
-    authDomain: env.VITE_FIREBASE_AUTH_DOMAIN || '',
-    firestoreDatabaseId: env.VITE_FIREBASE_DATABASE_ID || '',
-    storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET || '',
-    messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
+  const projectId = (env.VITE_FIREBASE_PROJECT_ID || '').trim();
+  const apiKey = (env.VITE_FIREBASE_API_KEY || '').trim();
+  if (!projectId || !apiKey) return null;
+
+  return {
+    projectId,
+    apiKey,
+    authDomain: (env.VITE_FIREBASE_AUTH_DOMAIN || `${projectId}.firebaseapp.com`).trim(),
+    firestoreDatabaseId: (env.VITE_FIREBASE_DATABASE_ID || '(default)').trim(),
+    storageBucket: (env.VITE_FIREBASE_STORAGE_BUCKET || `${projectId}.firebasestorage.app`).trim(),
+    appId: (env.VITE_FIREBASE_APP_ID || '').trim(),
+    messagingSenderId: (env.VITE_FIREBASE_MESSAGING_SENDER_ID || '').trim(),
   };
-  return merged.projectId && merged.apiKey && merged.firestoreDatabaseId ? merged : null;
 }
 
 export default defineConfig(({mode}) => {
