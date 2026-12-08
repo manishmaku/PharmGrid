@@ -10,6 +10,7 @@ import {
   advanceInventoryByDays,
   createDefaultAgentRules,
   evaluateAgentAutomation,
+  processOrderArrivals,
 } from '../src/engine/agentEngine.ts';
 
 test('advanceInventoryByDays reduces stock using FEFO and expires depleted/expired lots', () => {
@@ -120,4 +121,47 @@ test('evaluateAgentAutomation guarantees strictly unique log IDs across back-to-
   const allIds = [...run1.newLogs, ...run2.newLogs].map((l) => l.id);
   assert.equal(new Set(allIds).size, allIds.length);
 });
+
+test('processOrderArrivals delivers ordered stock into facility batches when expectedDeliveryDay arrives', () => {
+  const batches = createInitialBatches();
+  const initialTotalM = batches
+    .filter((b) => b.medicineId === 'MED-M')
+    .reduce((s, b) => s + b.quantity, 0);
+
+  const orderedPOs = {
+    'PO-MED-M': {
+      status: 'ordered' as const,
+      qty: 120,
+      approvedBy: 'Director',
+      updatedAt: '09:00',
+      expectedDeliveryDay: 12,
+      deliveryFacilityId: 'FAC-A',
+    },
+  };
+
+  const beforeArrival = processOrderArrivals({
+    batches,
+    orderedPOs,
+    medicines: MEDICINES,
+    facilities: FACILITIES,
+    newDay: 5,
+  });
+  assert.equal(beforeArrival.deliveryLogs.length, 0);
+  assert.ok(beforeArrival.remainingOrderedPOs['PO-MED-M']);
+
+  const onArrival = processOrderArrivals({
+    batches,
+    orderedPOs,
+    medicines: MEDICINES,
+    facilities: FACILITIES,
+    newDay: 12,
+  });
+  assert.equal(onArrival.deliveryLogs.length, 1);
+  assert.equal(onArrival.remainingOrderedPOs['PO-MED-M'], undefined);
+  const afterTotalM = onArrival.updatedBatches
+    .filter((b) => b.medicineId === 'MED-M')
+    .reduce((s, b) => s + b.quantity, 0);
+  assert.equal(afterTotalM, initialTotalM + 120);
+});
+
 

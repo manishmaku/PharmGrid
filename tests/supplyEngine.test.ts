@@ -150,3 +150,19 @@ test('applyTransferToBatches clamps safely when requested quantity exceeds avail
   assert.ok(updatedBatches.every((b) => b.quantity >= 0));
 });
 
+test('generateTransferProposals enforces maxDistanceKm filter and deducts transportCostUsd', () => {
+  const batches = createInitialBatches();
+  const consumption = createInitialConsumption();
+  const forecasts = computeCellForecasts(FACILITIES, MEDICINES, batches, consumption);
+
+  const nearbyOnly = generateTransferProposals(FACILITIES, MEDICINES, forecasts, {
+    maxDistanceKm: 20,
+  });
+  assert.ok(nearbyOnly.every((p) => p.distanceKm <= 20));
+  assert.ok(nearbyOnly.some((p) => p.fromFacilityId === 'FAC-B' && p.toFacilityId === 'FAC-A'));
+
+  const allRoutes = generateTransferProposals(FACILITIES, MEDICINES, forecasts);
+  assert.ok(allRoutes.every((p) => p.transportCostUsd > 0));
+});
+
+

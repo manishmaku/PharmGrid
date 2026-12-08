@@ -1,18 +1,25 @@
 import {
+  FACILITIES,
   MEDICINES,
   createInitialBatches,
   createInitialConsumption,
 } from '../data/seedData';
 import { createDefaultAgentRules } from '../engine/agentEngine';
-import type { PersistedSupplyState } from '../types/supply';
+import type { Facility, PersistedSupplyState, SeasonCondition } from '../types/supply';
 
 const STORAGE_KEY = 'pharmgrid.supply_state.v1';
+const VALID_SEASONS = new Set<SeasonCondition>(['monsoon', 'winter-flu', 'heatwave', 'pollen-peak']);
 
 export function createDefaultSupplyState(): PersistedSupplyState {
   return {
     schemaVersion: 1,
     scenarioId: 'baseline',
+    seasonId: 'monsoon',
     simulatedDay: 0,
+    globalSafetyBufferDays: 14,
+    recalledLotNumbers: [],
+    supplierSplits: {},
+    facilities: FACILITIES,
     batches: createInitialBatches(),
     consumption: createInitialConsumption(),
     medicines: MEDICINES,
@@ -44,6 +51,19 @@ export function loadSupplyState(): PersistedSupplyState {
     ) {
       return createDefaultSupplyState();
     }
+
+    const validFacilities: Facility[] = Array.isArray(parsed.facilities)
+      ? parsed.facilities.filter(
+          (f): f is Facility =>
+            Boolean(
+              f &&
+                typeof f === 'object' &&
+                typeof f.id === 'string' &&
+                typeof f.code === 'string' &&
+                typeof f.name === 'string',
+            ),
+        )
+      : FACILITIES;
 
     const validBatches = parsed.batches.filter(
       (b) =>
@@ -95,13 +115,40 @@ export function loadSupplyState(): PersistedSupplyState {
         )
       : createDefaultAgentRules();
 
+    const bufferDays =
+      typeof parsed.globalSafetyBufferDays === 'number' &&
+      Number.isFinite(parsed.globalSafetyBufferDays) &&
+      parsed.globalSafetyBufferDays >= 5 &&
+      parsed.globalSafetyBufferDays <= 30
+        ? Math.round(parsed.globalSafetyBufferDays)
+        : 14;
+
+    const seasonId: SeasonCondition =
+      typeof parsed.seasonId === 'string' && VALID_SEASONS.has(parsed.seasonId as SeasonCondition)
+        ? (parsed.seasonId as SeasonCondition)
+        : 'monsoon';
+
+    const recalledLotNumbers = Array.isArray(parsed.recalledLotNumbers)
+      ? parsed.recalledLotNumbers.filter((x): x is string => typeof x === 'string')
+      : [];
+
+    const supplierSplits =
+      parsed.supplierSplits && typeof parsed.supplierSplits === 'object' && !Array.isArray(parsed.supplierSplits)
+        ? parsed.supplierSplits
+        : {};
+
     return {
       schemaVersion: 1,
       scenarioId: parsed.scenarioId,
+      seasonId,
       simulatedDay:
         typeof parsed.simulatedDay === 'number' && Number.isFinite(parsed.simulatedDay) && parsed.simulatedDay >= 0
           ? parsed.simulatedDay
           : 0,
+      globalSafetyBufferDays: bufferDays,
+      recalledLotNumbers,
+      supplierSplits,
+      facilities: validFacilities.length >= 2 ? validFacilities : FACILITIES,
       batches: validBatches,
       consumption: validConsumption,
       medicines: validMedicines,

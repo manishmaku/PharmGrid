@@ -10,7 +10,6 @@ export interface ValidatedSnapshot {
 
 export function sanitizeText(input: unknown, maxLen: number): string {
   if (typeof input !== 'string') return '';
-  // Strip ASCII control characters except standard newline/tab
   const cleaned = input.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '').trim();
   return cleaned.slice(0, maxLen);
 }
@@ -147,12 +146,37 @@ export function securityHeadersMiddleware(
   res: Response,
   next: NextFunction,
 ): void {
+  const isProd = process.env.NODE_ENV === 'production';
+  const scriptSrc = isProd
+    ? "script-src 'self' https://apis.google.com https://nomadic-baton-rg33w.firebaseapp.com"
+    : "script-src 'self' 'unsafe-inline' https://apis.google.com https://nomadic-baton-rg33w.firebaseapp.com";
+
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
   res.setHeader('X-DNS-Prefetch-Control', 'off');
+  res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+  res.setHeader('Origin-Agent-Cluster', '?1');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  // Iframe-compatible Content Security Policy (permits AI Studio preview & Firebase Auth popup)
+  res.setHeader(
+    'Content-Security-Policy',
+    `default-src 'self'; ${scriptSrc}; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://lh3.googleusercontent.com; connect-src 'self' ws: wss: https://*.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://www.googleapis.com; frame-src 'self' https://nomadic-baton-rg33w.firebaseapp.com https://*.firebaseapp.com https://accounts.google.com; form-action 'self'; object-src 'none'; base-uri 'self'`,
+  );
   if (req.path.startsWith('/api/')) {
     res.setHeader('Cache-Control', 'no-store');
+  }
+  next();
+}
+
+export function requireJsonContentType(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): void {
+  if (req.method === 'POST' && !req.is('application/json')) {
+    res.status(415).json({ error: 'Content-Type must be application/json.' });
+    return;
   }
   next();
 }
@@ -167,8 +191,7 @@ export function createRateLimiter(options: { windowMs: number; maxRequests: numb
 
     if (!record || now > record.resetAt) {
       hits.set(ip, { count: 1, resetAt: now + options.windowMs });
-      // Bound map growth under heavy churn
-      if (hits.size > 1000) {
+      if (hits.size > 500) {
         for (const [key, val] of hits.entries()) {
           if (now > val.resetAt) hits.delete(key);
         }
@@ -191,16 +214,10 @@ export function createRateLimiter(options: { windowMs: number; maxRequests: numb
   };
 }
 
-const ALLOWED_MEDICINE_IDS = new Set([
-  'ALL',
-  'MED-X',
-  'MED-Y',
-  'MED-Z',
-  'MED-H',
-  'MED-M',
-  'MED-S',
-  'MED-O',
-]);
+const MEDICINE_ID_PATTERN = /^MED-([XYZHMOS]|C[0-9]{1,8})$/;
+function isAllowedMedicineId(val: unknown): val is string {
+  return typeof val === 'string' && (val === 'ALL' || MEDICINE_ID_PATTERN.test(val));
+}
 const ALLOWED_POLICIES = new Set(['auto_transfer', 'auto_order', 'transfer_then_order']);
 const ALLOWED_ACTION_TYPES = new Set([
   'dispatch_transfer',
@@ -220,9 +237,7 @@ export function sanitizeAgentCommandPlan(raw: unknown) {
   const newRules = rawRules
     .filter(isPlainObject)
     .map((r) => {
-      const medId = typeof r.medicineId === 'string' && ALLOWED_MEDICINE_IDS.has(r.medicineId)
-        ? r.medicineId
-        : 'ALL';
+      const medId = isAllowedMedicineId(r.medicineId) ? r.medicineId : 'ALL';
       const policy = typeof r.policy === 'string' && ALLOWED_POLICIES.has(r.policy)
         ? r.policy
         : 'transfer_then_order';
@@ -249,7 +264,7 @@ export function sanitizeAgentCommandPlan(raw: unknown) {
     .filter((a) => typeof a.type === 'string' && ALLOWED_ACTION_TYPES.has(a.type))
     .map((a) => ({
       type: a.type as string,
-      ...(typeof a.medicineId === 'string' && ALLOWED_MEDICINE_IDS.has(a.medicineId)
+      ...(isAllowedMedicineId(a.medicineId)
         ? { medicineId: a.medicineId }
         : {}),
       ...(typeof a.quantity === 'number' && Number.isFinite(a.quantity)
@@ -294,4 +309,3 @@ export function sanitizeDecisionBrief(raw: unknown) {
     confidenceNotes: sanitizeText(obj.confidenceNotes, 400) || 'Monitor 14-day consumption trends and lead times.',
   };
 }
-

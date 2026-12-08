@@ -28,7 +28,7 @@ export function createDefaultAgentRules(): AgentRule[] {
   return [
     {
       id: 'RULE-SHARE-LOW',
-      label: 'Auto-share stock when any clinic drops below 6 days left',
+      label: 'Share stock below 6d',
       medicineId: 'ALL',
       triggerDaysLeft: 6,
       policy: 'auto_transfer',
@@ -36,7 +36,7 @@ export function createDefaultAgentRules(): AgentRule[] {
     },
     {
       id: 'RULE-REORDER-DEFICIT',
-      label: 'Auto-order from supplier when combined stock drops below 14 days left',
+      label: 'Auto-order below 14d',
       medicineId: 'ALL',
       triggerDaysLeft: 14,
       policy: 'auto_order',
@@ -44,7 +44,7 @@ export function createDefaultAgentRules(): AgentRule[] {
     },
     {
       id: 'RULE-INSULIN-GUARD',
-      label: 'Keep Insulin Glargine above 8 days left at every clinic',
+      label: 'Insulin 100U/mL below 8d',
       medicineId: 'MED-Z',
       triggerDaysLeft: 8,
       policy: 'transfer_then_order',
@@ -101,6 +101,67 @@ export function advanceInventoryByDays(
   return nextBatches;
 }
 
+/**
+ * Delivers any placed supplier purchase orders whose `expectedDeliveryDay <= newDay`
+ * directly into clinic inventory batches, clearing delivered POs so future reorders work.
+ */
+export function processOrderArrivals(params: {
+  batches: InventoryBatch[];
+  orderedPOs: Record<string, OrderedProcurementRecord>;
+  medicines: Medicine[];
+  facilities: Facility[];
+  newDay: number;
+}): {
+  updatedBatches: InventoryBatch[];
+  remainingOrderedPOs: Record<string, OrderedProcurementRecord>;
+  deliveryLogs: AgentLogEntry[];
+} {
+  const { orderedPOs, medicines, facilities, newDay } = params;
+  const updatedBatches = params.batches.map((b) => ({ ...b }));
+  const remainingOrderedPOs: Record<string, OrderedProcurementRecord> = {};
+  const deliveryLogs: AgentLogEntry[] = [];
+  const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+  for (const [poId, order] of Object.entries(orderedPOs)) {
+    const medId = poId.replace(/^PO-/, '');
+    const med = medicines.find((m) => m.id === medId);
+
+    if (
+      order.status === 'ordered' &&
+      typeof order.expectedDeliveryDay === 'number' &&
+      newDay >= order.expectedDeliveryDay &&
+      med
+    ) {
+      const targetFac =
+        facilities.find((f) => f.id === order.deliveryFacilityId) ?? facilities[1] ?? facilities[0];
+
+      if (targetFac) {
+        updatedBatches.push({
+          id: nextAgentStepId(`DELIV-${med.id}`),
+          facilityId: targetFac.id,
+          medicineId: med.id,
+          lotNumber: `SUP-${newDay}-${med.id.replace('MED-', '')}`,
+          quantity: order.qty,
+          daysUntilExpiry: 180,
+        });
+        deliveryLogs.push({
+          id: nextAgentStepId('AGL-DELIV'),
+          timestamp: nowTime,
+          simulatedDay: newDay,
+          source: 'autopilot',
+          actionSummary: `Delivered ${order.qty} ${med.unit} of ${med.name} → ${targetFac.code}`,
+          reason: `Day ${newDay} arrival`,
+        });
+        continue;
+      }
+    }
+
+    remainingOrderedPOs[poId] = order;
+  }
+
+  return { updatedBatches, remainingOrderedPOs, deliveryLogs };
+}
+
 export interface AutopilotRunResult {
   updatedBatches: InventoryBatch[];
   newResolvedTransfers: Record<string, ResolvedTransferRecord>;
@@ -108,10 +169,6 @@ export interface AutopilotRunResult {
   newLogs: AgentLogEntry[];
 }
 
-/**
- * Evaluates active AgentRules against current inventory forecasts and automatically
- * dispatches transfers or initiates supplier purchase orders when thresholds are crossed.
- */
 export function evaluateAgentAutomation(params: {
   facilities: Facility[];
   medicines: Medicine[];
@@ -149,7 +206,6 @@ export function evaluateAgentAutomation(params: {
 
   let stepSeq = 0;
 
-  // Pass 1: Automated clinic-to-clinic transfers
   const forecastsAfterCheck1: CellForecast[] = computeCellForecasts(
     facilities,
     medicines,
@@ -188,7 +244,7 @@ export function evaluateAgentAutomation(params: {
         proposalSnapshot: proposal,
         status: 'dispatched',
         qty: movedQty,
-        actor: 'PharmGrid Autopilot Agent',
+        actor: 'Supply Agent',
         updatedAt: nowTime,
       };
       newLogs.push({
@@ -196,13 +252,12 @@ export function evaluateAgentAutomation(params: {
         timestamp: nowTime,
         simulatedDay,
         source: 'autopilot',
-        actionSummary: `Auto-sent ${movedQty} ${proposal.unit} of ${proposal.medicineName} (${proposal.fromFacilityCode} → ${proposal.toFacilityCode})`,
-        reason: `Triggered by "${matchingRule.label}" because ${proposal.toFacilityCode} dropped to ${proposal.destDaysCoverBefore} days left.`,
+        actionSummary: `Sent ${movedQty} ${proposal.unit} · ${proposal.medicineName} (${proposal.fromFacilityCode} → ${proposal.toFacilityCode})`,
+        reason: `${proposal.destDaysCoverBefore}d left`,
       });
     }
   }
 
-  // Pass 2: Recompute forecasts after transfers and evaluate automated supplier orders
   const forecastsAfterTransfers = computeCellForecasts(
     facilities,
     medicines,
@@ -232,13 +287,13 @@ export function evaluateAgentAutomation(params: {
     const totalBurn = medCells.reduce((s, c) => s + c.dailyBurnRate, 0);
     const networkDays = totalBurn > 0 ? Number((totalStock / totalBurn).toFixed(1)) : 999;
     const lowestCellDays = Math.min(...medCells.map((c) => c.daysOfCover));
+    const lowestCell = [...medCells].sort((a, b) => a.daysOfCover - b.daysOfCover)[0];
 
     const existingPO = procurementList.find((p) => p.medicineId === med.id);
 
     const matchingOrderRule = activeRules.find((r) => {
       if (r.medicineId !== 'ALL' && r.medicineId !== med.id) return false;
       if (r.policy !== 'auto_order' && r.policy !== 'transfer_then_order') return false;
-      // Specific-medicine rules check lowest clinic or network days; ALL rules check network days
       if (r.medicineId !== 'ALL') {
         return lowestCellDays <= r.triggerDaysLeft || networkDays <= r.triggerDaysLeft;
       }
@@ -247,7 +302,6 @@ export function evaluateAgentAutomation(params: {
 
     if (!matchingOrderRule) continue;
 
-    // For transfer_then_order, only place supplier order if lowest clinic or network total remains below threshold
     if (
       matchingOrderRule.policy === 'transfer_then_order' &&
       lowestCellDays > matchingOrderRule.triggerDaysLeft &&
@@ -265,8 +319,10 @@ export function evaluateAgentAutomation(params: {
     newOrderedPOs[poId] = {
       status: 'ordered',
       qty: orderQty,
-      approvedBy: 'PharmGrid Autopilot Agent',
+      approvedBy: 'Supply Agent',
       updatedAt: nowTime,
+      expectedDeliveryDay: simulatedDay + med.leadTimeDays,
+      deliveryFacilityId: lowestCell?.facilityId ?? facilities[1]?.id,
     };
 
     newLogs.push({
@@ -274,8 +330,8 @@ export function evaluateAgentAutomation(params: {
       timestamp: nowTime,
       simulatedDay,
       source: 'autopilot',
-      actionSummary: `Auto-ordered ${orderQty} ${med.unit} of ${med.name} from ${med.supplierName}`,
-      reason: `Triggered by "${matchingOrderRule.label}" (${networkDays}d combined supply left; lowest clinic at ${lowestCellDays.toFixed(1)}d).`,
+      actionSummary: `Auto-ordered ${orderQty} ${med.unit} · ${med.name}`,
+      reason: `${networkDays}d network left`,
     });
   }
 

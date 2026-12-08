@@ -50,7 +50,7 @@ export interface ConsumptionRecord {
   medicineId: string;
   /** 14 daily historical consumption figures (oldest -> yesterday) */
   dailyHistory: number[];
-  /** Weighted / forecasted daily usage rate */
+  /** Weighted & trend-adjusted daily usage rate */
   dailyBurnRate: number;
   /** % change comparing last 5 days vs prior 9 days */
   trendPct: number;
@@ -112,6 +112,7 @@ export interface TransferProposal {
   distanceKm: number;
   estimatedTransitHours: number;
   transportMode: string;
+  transportCostUsd: number;
   sourceDaysCoverBefore: number;
   sourceDaysCoverAfter: number;
   destDaysCoverBefore: number;
@@ -144,6 +145,7 @@ export interface ProcurementRecommendation {
   status: ProcurementStatus;
   approvedBy?: string;
   updatedAt?: string;
+  expectedDeliveryDay?: number;
 }
 
 export interface AuditLogEntry {
@@ -200,6 +202,8 @@ export interface OrderedProcurementRecord {
   qty: number;
   approvedBy: string;
   updatedAt: string;
+  expectedDeliveryDay?: number;
+  deliveryFacilityId?: string;
 }
 
 export type AgentActionPolicy = 'auto_transfer' | 'auto_order' | 'transfer_then_order';
@@ -207,7 +211,7 @@ export type AgentActionPolicy = 'auto_transfer' | 'auto_order' | 'transfer_then_
 export interface AgentRule {
   id: string;
   label: string;
-  medicineId: string; // 'ALL' or specific medicineId like 'MED-X'
+  medicineId: string;
   triggerDaysLeft: number;
   policy: AgentActionPolicy;
   orderQuantityOverride?: number;
@@ -240,10 +244,67 @@ export interface AgentCommandPlan {
   }>;
 }
 
+export interface UndoActionSnapshot {
+  id: string;
+  label: string;
+  batches: InventoryBatch[];
+  resolvedTransfers: Record<string, ResolvedTransferRecord>;
+  orderedPOs: Record<string, OrderedProcurementRecord>;
+  auditLog: AuditLogEntry[];
+}
+
+export type SeasonCondition = 'monsoon' | 'winter-flu' | 'heatwave' | 'pollen-peak';
+
+export interface WeatherDemandShift {
+  medicineId: string;
+  medicineName: string;
+  diseaseDriver: string;
+  demandChangePct: number;
+  adjustedDailyBurn: number;
+}
+
+export interface ColdChainRecallAlert {
+  batchId: string;
+  lotNumber: string;
+  facilityId: string;
+  facilityCode: string;
+  medicineId: string;
+  medicineName: string;
+  quantity: number;
+  unit: string;
+  tempExcursionC: number;
+  recalled: boolean;
+}
+
+export interface WeatherColdChainReport {
+  seasonId: SeasonCondition;
+  seasonLabel: string;
+  ambientTempC: number;
+  humidityPct: number;
+  headline: string;
+  demandShifts: WeatherDemandShift[];
+  coldChainAlerts: ColdChainRecallAlert[];
+}
+
+export type SupplierSplitRatio = '100-0' | '60-40' | '50-50';
+
+export interface ScannedBarcodeEntry {
+  rawCode: string;
+  medicineId: string;
+  facilityId: string;
+  lotNumber: string;
+  deltaUnits: number;
+}
+
 export interface PersistedSupplyState {
   schemaVersion: 1;
   scenarioId: string;
+  seasonId?: SeasonCondition;
   simulatedDay?: number;
+  globalSafetyBufferDays?: number;
+  recalledLotNumbers?: string[];
+  supplierSplits?: Record<string, SupplierSplitRatio>;
+  facilities?: Facility[];
   batches: InventoryBatch[];
   consumption: ConsumptionRecord[];
   medicines: Medicine[];

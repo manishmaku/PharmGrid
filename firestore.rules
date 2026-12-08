@@ -1,0 +1,416 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Reusable Primitives ----
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isVerifiedUser() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'manishmaku2007@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function workspaceDoc(workspaceId) {
+      return get(/databases/$(database)/documents/workspaces/$(workspaceId)).data;
+    }
+
+    function memberPath(workspaceId, uid) {
+      return /databases/$(database)/documents/workspaces/$(workspaceId)/members/$(uid);
+    }
+
+    function isWorkspaceOwner(workspaceId) {
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/workspaces/$(workspaceId)) &&
+        workspaceDoc(workspaceId).ownerId == request.auth.uid;
+    }
+
+    function isWorkspaceMember(workspaceId) {
+      return isVerifiedUser() && (
+        exists(memberPath(workspaceId, request.auth.uid)) ||
+        isWorkspaceOwner(workspaceId) ||
+        isAdmin()
+      );
+    }
+
+    function isWorkspaceDirector(workspaceId) {
+      return isVerifiedUser() && (
+        isWorkspaceOwner(workspaceId) ||
+        isAdmin() ||
+        (exists(memberPath(workspaceId, request.auth.uid)) &&
+          get(memberPath(workspaceId, request.auth.uid)).data.role == 'director')
+      );
+    }
+
+    // ---- Entity Validation Blueprints (Synced with firebase-blueprint.json) ----
+    function isValidPrivateProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'defaultWorkspaceId', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        (!('defaultWorkspaceId' in data) || isValidId(data.defaultWorkspaceId)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspace(data) {
+      return data.keys().hasAll([
+          'name', 'ownerId', 'joinCode', 'seasonId', 'simulatedDay',
+          'globalSafetyBufferDays', 'agentEnabled', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'name', 'ownerId', 'joinCode', 'seasonId', 'simulatedDay',
+          'globalSafetyBufferDays', 'agentEnabled', 'createdAt', 'updatedAt'
+        ]) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
+        isValidId(data.ownerId) &&
+        data.joinCode is string && data.joinCode.size() >= 6 && data.joinCode.size() <= 32 && data.joinCode.matches('^[A-Z0-9\\-]+$') &&
+        data.seasonId in ['monsoon', 'winter-flu', 'heatwave', 'pollen-peak'] &&
+        data.simulatedDay is number && data.simulatedDay >= 0 && data.simulatedDay <= 365 &&
+        data.globalSafetyBufferDays is number && data.globalSafetyBufferDays >= 5 && data.globalSafetyBufferDays <= 30 &&
+        data.agentEnabled is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceMember(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'inviteCode', 'addedBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'role', 'inviteCode', 'addedBy', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.role in ['director', 'pharmacist'] &&
+        data.inviteCode is string && data.inviteCode.size() >= 6 && data.inviteCode.size() <= 32 && data.inviteCode.matches('^[A-Z0-9\\-]+$') &&
+        isValidId(data.addedBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFacility(data) {
+      return data.keys().hasAll(['code', 'name', 'coldChainCapable', 'ownerId', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['code', 'name', 'coldChainCapable', 'ownerId', 'createdAt', 'updatedAt']) &&
+        data.code is string && data.code.size() >= 1 && data.code.size() <= 60 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.coldChainCapable is bool &&
+        isValidId(data.ownerId) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMedicine(data) {
+      return data.keys().hasAll([
+          'name', 'unit', 'storage', 'safetyBufferDays', 'unitCostUsd',
+          'leadTimeDays', 'ownerId', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'name', 'unit', 'storage', 'safetyBufferDays', 'unitCostUsd',
+          'leadTimeDays', 'ownerId', 'createdAt', 'updatedAt'
+        ]) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 140 &&
+        data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 32 &&
+        data.storage in ['15-25°C Ambient', '2-8°C Refrigerated'] &&
+        data.safetyBufferDays is number && data.safetyBufferDays >= 5 && data.safetyBufferDays <= 30 &&
+        data.unitCostUsd is number && data.unitCostUsd >= 0 && data.unitCostUsd <= 50000 &&
+        data.leadTimeDays is number && data.leadTimeDays >= 1 && data.leadTimeDays <= 60 &&
+        isValidId(data.ownerId) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBatch(data) {
+      return data.keys().hasAll([
+          'facilityId', 'medicineId', 'lotNumber', 'quantity',
+          'daysUntilExpiry', 'recalled', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'facilityId', 'medicineId', 'lotNumber', 'quantity',
+          'daysUntilExpiry', 'recalled', 'updatedBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.facilityId) &&
+        isValidId(data.medicineId) &&
+        data.lotNumber is string && data.lotNumber.size() >= 1 && data.lotNumber.size() <= 64 &&
+        data.quantity is number && data.quantity >= 0 && data.quantity <= 100000 &&
+        data.daysUntilExpiry is number && data.daysUntilExpiry >= -365 && data.daysUntilExpiry <= 3650 &&
+        data.recalled is bool &&
+        isValidId(data.updatedBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidConsumption(data) {
+      return data.keys().hasAll(['facilityId', 'medicineId', 'dailyBurnRate', 'updatedBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['facilityId', 'medicineId', 'dailyBurnRate', 'updatedBy', 'createdAt', 'updatedAt']) &&
+        isValidId(data.facilityId) &&
+        isValidId(data.medicineId) &&
+        data.dailyBurnRate is number && data.dailyBurnRate >= 0.1 && data.dailyBurnRate <= 500 &&
+        isValidId(data.updatedBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['actor', 'actionType', 'summary', 'simulatedDay', 'authorUid', 'createdAt']) &&
+        data.keys().hasOnly(['actor', 'actionType', 'summary', 'simulatedDay', 'authorUid', 'createdAt']) &&
+        data.actor is string && data.actor.size() >= 1 && data.actor.size() <= 64 &&
+        data.actionType is string && data.actionType.size() >= 1 && data.actionType.size() <= 64 &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 240 &&
+        data.simulatedDay is number && data.simulatedDay >= 0 && data.simulatedDay <= 365 &&
+        isValidId(data.authorUid) &&
+        data.createdAt is timestamp;
+    }
+
+    // ---- Startup Connection Validation ----
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // ---- Bootstrapped Admins Collection (No client writes) ----
+    match /admins/{uid} {
+      allow get: if isOwner(uid) || isAdmin();
+      allow list, create, update, delete: if false;
+    }
+
+    // ---- Isolated User PII Profile ----
+    match /users/{userId}/private/profile {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if false;
+      allow create: if isValidId(userId) &&
+        (isOwner(userId) || isAdmin()) &&
+        isValidPrivateProfile(incoming()) &&
+        incoming().uid == userId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) &&
+        (isOwner(userId) || isAdmin()) &&
+        isValidPrivateProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'defaultWorkspaceId', 'updatedAt']);
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // ---- Shared Clinic Workspaces & Atomic Member Sync ----
+    match /workspaces/{workspaceId} {
+      allow get: if isValidId(workspaceId) && (
+        isWorkspaceMember(workspaceId) ||
+        (resource != null && existing().ownerId == request.auth.uid)
+      );
+      allow list: if isVerifiedUser() && (
+        resource.data.ownerId == request.auth.uid || isAdmin()
+      );
+      allow create: if isValidId(workspaceId) &&
+        isVerifiedUser() &&
+        isValidWorkspace(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(memberPath(workspaceId, request.auth.uid));
+
+      allow update: if isValidId(workspaceId) &&
+        isVerifiedUser() &&
+        isValidWorkspace(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (isWorkspaceDirector(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'joinCode', 'seasonId', 'simulatedDay', 'globalSafetyBufferDays', 'agentEnabled', 'updatedAt'
+          ])) ||
+          (isWorkspaceMember(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'seasonId', 'simulatedDay', 'globalSafetyBufferDays', 'agentEnabled', 'updatedAt'
+          ]))
+        );
+
+      allow delete: if isValidId(workspaceId) && (isWorkspaceOwner(workspaceId) || isAdmin());
+
+      // ---- Subcollection: Workspace Members (Master Gate + Invite Code Anti-Escalation) ----
+      match /members/{memberUid} {
+        allow get: if isValidId(workspaceId) && isValidId(memberUid) && (
+          isOwner(memberUid) || isWorkspaceOwner(workspaceId) || isAdmin()
+        );
+        allow list: if isWorkspaceMember(workspaceId) || (isVerifiedUser() && resource.data.uid == request.auth.uid);
+        allow create: if isValidId(workspaceId) && isValidId(memberUid) &&
+          isVerifiedUser() &&
+          isValidWorkspaceMember(incoming()) &&
+          incoming().uid == memberUid &&
+          incoming().addedBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time && (
+            // Case 1: Workspace creator creating their own initial director record atomically
+            (memberUid == request.auth.uid &&
+              incoming().role == 'director' &&
+              getAfter(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid &&
+              incoming().inviteCode == getAfter(/databases/$(database)/documents/workspaces/$(workspaceId)).data.joinCode) ||
+            // Case 2: Existing workspace owner or admin adding staff
+            (isWorkspaceOwner(workspaceId) || isAdmin()) ||
+            // Case 3: Another verified clinic staff member joining with matching clinic joinCode (strictly pharmacist role)
+            (memberUid == request.auth.uid &&
+              incoming().role == 'pharmacist' &&
+              exists(/databases/$(database)/documents/workspaces/$(workspaceId)) &&
+              incoming().inviteCode == workspaceDoc(workspaceId).joinCode)
+          );
+
+        allow update: if isValidId(workspaceId) && isValidId(memberUid) &&
+          isVerifiedUser() &&
+          isValidWorkspaceMember(incoming()) &&
+          incoming().uid == existing().uid &&
+          incoming().addedBy == existing().addedBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            (isWorkspaceOwner(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'displayName', 'updatedAt'])) ||
+            (isOwner(memberUid) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
+          );
+
+        allow delete: if isValidId(workspaceId) && isValidId(memberUid) && (
+          isWorkspaceOwner(workspaceId) || isAdmin() || isOwner(memberUid)
+        );
+      }
+
+      // ---- Subcollection: Clinics / Facilities (Bound to verified workspace member) ----
+      match /facilities/{facilityId} {
+        allow get: if isValidId(workspaceId) && isValidId(facilityId) && isWorkspaceMember(workspaceId);
+        allow list: if isWorkspaceMember(workspaceId);
+        allow create: if isValidId(workspaceId) && isValidId(facilityId) &&
+          isVerifiedUser() &&
+          isValidFacility(incoming()) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceMember(workspaceId);
+        allow update: if isValidId(workspaceId) && isValidId(facilityId) &&
+          isVerifiedUser() &&
+          isValidFacility(incoming()) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            (isWorkspaceMember(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'coldChainCapable', 'updatedAt']))
+          );
+        allow delete: if isValidId(workspaceId) && isValidId(facilityId) && (
+          isWorkspaceDirector(workspaceId) || isAdmin()
+        );
+      }
+
+      // ---- Subcollection: Medicines (Bound to verified workspace member) ----
+      match /medicines/{medicineId} {
+        allow get: if isValidId(workspaceId) && isValidId(medicineId) && isWorkspaceMember(workspaceId);
+        allow list: if isWorkspaceMember(workspaceId);
+        allow create: if isValidId(workspaceId) && isValidId(medicineId) &&
+          isVerifiedUser() &&
+          isValidMedicine(incoming()) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceMember(workspaceId);
+        allow update: if isValidId(workspaceId) && isValidId(medicineId) &&
+          isVerifiedUser() &&
+          isValidMedicine(incoming()) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            (isWorkspaceMember(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['safetyBufferDays', 'leadTimeDays', 'updatedAt']))
+          );
+        allow delete: if isValidId(workspaceId) && isValidId(medicineId) && (
+          isWorkspaceDirector(workspaceId) || isAdmin()
+        );
+      }
+
+      // ---- Subcollection: Live Inventory Batches (Bound to verified workspace member) ----
+      match /batches/{batchId} {
+        allow get: if isValidId(workspaceId) && isValidId(batchId) && isWorkspaceMember(workspaceId);
+        allow list: if isWorkspaceMember(workspaceId);
+        allow create: if isValidId(workspaceId) && isValidId(batchId) &&
+          isVerifiedUser() &&
+          isValidBatch(incoming()) &&
+          incoming().updatedBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceMember(workspaceId);
+        allow update: if isValidId(workspaceId) && isValidId(batchId) &&
+          isVerifiedUser() &&
+          isValidBatch(incoming()) &&
+          incoming().updatedBy == request.auth.uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            (isWorkspaceMember(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'quantity', 'daysUntilExpiry', 'recalled', 'updatedBy', 'updatedAt'
+            ]))
+          );
+        allow delete: if isValidId(workspaceId) && isValidId(batchId) && (
+          isWorkspaceMember(workspaceId) || isAdmin()
+        );
+      }
+
+      // ---- Subcollection: Clinic Daily Usage Rates (Bound to verified workspace member) ----
+      match /consumption/{recordId} {
+        allow get: if isValidId(workspaceId) && isValidId(recordId) && isWorkspaceMember(workspaceId);
+        allow list: if isWorkspaceMember(workspaceId);
+        allow create: if isValidId(workspaceId) && isValidId(recordId) &&
+          isVerifiedUser() &&
+          isValidConsumption(incoming()) &&
+          incoming().updatedBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceMember(workspaceId);
+        allow update: if isValidId(workspaceId) && isValidId(recordId) &&
+          isVerifiedUser() &&
+          isValidConsumption(incoming()) &&
+          incoming().updatedBy == request.auth.uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            (isWorkspaceMember(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'dailyBurnRate', 'updatedBy', 'updatedAt'
+            ]))
+          );
+        allow delete: if isValidId(workspaceId) && isValidId(recordId) && (
+          isWorkspaceDirector(workspaceId) || isAdmin()
+        );
+      }
+
+      // ---- Subcollection: Append-Only Operational Audit Logs ----
+      match /auditLogs/{logId} {
+        allow get: if isValidId(workspaceId) && isValidId(logId) && isWorkspaceMember(workspaceId);
+        allow list: if isWorkspaceMember(workspaceId);
+        allow create: if isValidId(workspaceId) && isValidId(logId) &&
+          isVerifiedUser() &&
+          isValidAuditLog(incoming()) &&
+          incoming().authorUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          isWorkspaceMember(workspaceId);
+        allow update, delete: if false;
+      }
+    }
+  }
+}

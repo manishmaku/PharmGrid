@@ -6,6 +6,7 @@ import {
   createInitialBatches,
   createInitialConsumption,
 } from '../data/seedData';
+import { getFacilityDistance } from './supplyActions';
 import type {
   CellForecast,
   ConsumptionRecord,
@@ -42,7 +43,6 @@ export function computeCellForecasts(
   batches: InventoryBatch[],
   consumption: ConsumptionRecord[],
 ): CellForecast[] {
-  // Pre-index batches and consumption in O(B + C) so lookup is O(1) per cell
   const batchMap = new Map<string, InventoryBatch[]>();
   for (const b of batches) {
     if (b.quantity <= 0) continue;
@@ -183,11 +183,17 @@ export function computeExpiryRisks(
   );
 }
 
+export interface TransferGenerationOptions {
+  maxDistanceKm?: number;
+}
+
 export function generateTransferProposals(
   facilities: Facility[],
   medicines: Medicine[],
   forecasts: CellForecast[],
+  options: TransferGenerationOptions = {},
 ): TransferProposal[] {
+  const maxDistanceKm = options.maxDistanceKm ?? Number.POSITIVE_INFINITY;
   const facilityMap = new Map(facilities.map((f) => [f.id, f]));
   const proposals: TransferProposal[] = [];
 
@@ -229,6 +235,11 @@ export function generateTransferProposals(
           continue;
         }
 
+        const dist = getFacilityDistance(srcFac.id, destFac.id);
+        if (dist.km > maxDistanceKm) {
+          continue;
+        }
+
         const candidateBatch =
           donor.batches.find(
             (b) => b.quantity > 0 && Math.floor(b.daysUntilExpiry * dest.dailyBurnRate) >= 8,
@@ -239,14 +250,18 @@ export function generateTransferProposals(
         const qty = Math.min(available, desiredUnits, candidateBatch.quantity, maxConsumableBeforeExpiry);
         if (qty < 4) continue;
 
-        const dist = DISTANCE_MATRIX[srcFac.id]?.[destFac.id] ?? { km: 25, hours: 1.5 };
+        const ratePerKm = med.storage === '2-8°C Refrigerated' ? 2.65 : 1.85;
+        const transportCostUsd = Number((dist.km * ratePerKm).toFixed(2));
         const sourceAfterUnits = donor.totalUnits - qty;
         const destAfterUnits = dest.totalUnits + qty;
         const sourceDaysAfter = Number((sourceAfterUnits / donor.dailyBurnRate).toFixed(1));
         const destDaysAfter = Number((destAfterUnits / dest.dailyBurnRate).toFixed(1));
 
         const wastePrevented = Math.min(qty, donor.projectedWasteUnits);
-        const costSaved = Number((wastePrevented * med.unitCostUsd).toFixed(2));
+        const grossSaved = wastePrevented * med.unitCostUsd;
+        const costSaved = wastePrevented > 0
+          ? Number(Math.max(0, grossSaved - transportCostUsd).toFixed(2))
+          : 0;
 
         donorRemaining.set(donor.facilityId, available - qty);
 
@@ -271,18 +286,16 @@ export function generateTransferProposals(
           estimatedTransitHours: dist.hours,
           transportMode:
             med.storage === '2-8°C Refrigerated'
-              ? 'Cold-Box Van (2-8°C)'
-              : 'Hospital Courier Van',
+              ? 'Cold-Box Van'
+              : 'Courier Van',
+          transportCostUsd,
           sourceDaysCoverBefore: donor.daysOfCover,
           sourceDaysCoverAfter: sourceDaysAfter,
           destDaysCoverBefore: dest.daysOfCover,
           destDaysCoverAfter: destDaysAfter,
           wastePreventedUnits: wastePrevented,
           costSavedUsd: costSaved,
-          rationale:
-            wastePrevented > 0
-              ? `${destFac.code} will run out in ${dest.daysOfCover} days, while ${srcFac.code} has ${donor.totalUnits} ${med.unit} with ${wastePrevented} ${med.unit} expiring soon (Batch ${candidateBatch.lotNumber}, ${candidateBatch.daysUntilExpiry}d left).`
-              : `${destFac.code} will run out in ${dest.daysOfCover} days. ${srcFac.code} has ${donor.daysOfCover} days of supply and can safely spare ${qty} ${med.unit}.`,
+          rationale: `${srcFac.code} → ${destFac.code} (${qty} ${med.unit})`,
           status: 'proposed',
         });
 
@@ -296,7 +309,6 @@ export function generateTransferProposals(
 
 /**
  * Atomically moves `requestedQty` units from source facility FEFO batches to destination facility.
- * Guarantees no negative batch quantities and creates collision-free transferred batch IDs.
  */
 export function applyTransferToBatches(
   batches: InventoryBatch[],
@@ -404,10 +416,7 @@ export function generateProcurementPlan(
         urgency,
         primaryFacilityId: primaryFacility.id,
         primaryFacilityCode: primaryFacility.code,
-        rationale:
-          urgency === 'expedited'
-            ? `All clinics combined only have ${networkDaysOfCover} days of supply left (${totalStock} ${med.unit}), while delivery takes ${med.leadTimeDays} days. No clinic has spare stock to share with ${primaryFacility.code}.`
-            : `Combined supply (${networkDaysOfCover} days) is below the ${reorderThresholdDays}-day reorder point (${med.leadTimeDays}d delivery + ${med.safetyBufferDays}d safety buffer).`,
+        rationale: `${recommendedOrderQty} ${med.unit} → ${primaryFacility.code}`,
         status: 'recommended',
       });
     }

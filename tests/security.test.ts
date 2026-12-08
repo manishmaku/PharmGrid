@@ -72,7 +72,25 @@ test('securityHeadersMiddleware applies nosniff, Referrer-Policy, and no-store f
   assert.equal(nextCalled, true);
   assert.equal(headers['X-Content-Type-Options'], 'nosniff');
   assert.equal(headers['Referrer-Policy'], 'strict-origin-when-cross-origin');
+  assert.equal(headers['Permissions-Policy'], 'camera=(self), microphone=(), geolocation=()');
+  assert.equal(headers['X-DNS-Prefetch-Control'], 'off');
+  assert.equal(headers['X-Permitted-Cross-Domain-Policies'], 'none');
+  assert.equal(headers['Origin-Agent-Cluster'], '?1');
+  assert.equal(headers['Cross-Origin-Opener-Policy'], 'same-origin-allow-popups');
   assert.equal(headers['Cache-Control'], 'no-store');
+  assert.ok(headers['Content-Security-Policy'].includes("form-action 'self'"));
+
+  const prevEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'production';
+  const prodHeaders: Record<string, string> = {};
+  securityHeadersMiddleware(
+    { path: '/' } as Request,
+    { setHeader(name: string, value: string) { prodHeaders[name] = value; } } as unknown as Response,
+    () => {},
+  );
+  process.env.NODE_ENV = prevEnv;
+  assert.ok(prodHeaders['Content-Security-Policy'].includes("script-src 'self' https://apis.google.com"));
+  assert.equal(prodHeaders['Content-Security-Policy'].includes("script-src 'self' 'unsafe-inline'"), false);
 });
 
 test('createRateLimiter blocks requests after exceeding threshold', () => {
@@ -124,6 +142,7 @@ test('sanitizeAgentCommandPlan enforces allowlisted IDs, policies, and safe boun
       { type: 'drop_database' },
       { type: 'advance_days', days: 50 },
       { type: 'place_order', medicineId: 'MED-H', quantity: 150 },
+      { type: 'place_order', medicineId: 'MED-C9001', quantity: 80 },
     ],
   });
 
@@ -132,11 +151,12 @@ test('sanitizeAgentCommandPlan enforces allowlisted IDs, policies, and safe boun
   assert.equal(sanitized.newRules[0].triggerDaysLeft, 60);
   assert.equal(sanitized.newRules[0].policy, 'transfer_then_order');
   assert.equal(sanitized.newRules[0].orderQuantityOverride, 2000);
-  assert.equal(sanitized.immediateActions.length, 2);
+  assert.equal(sanitized.immediateActions.length, 3);
   assert.equal(sanitized.immediateActions[0].type, 'advance_days');
   assert.equal(sanitized.immediateActions[0].days, 14);
   assert.equal(sanitized.immediateActions[1].type, 'place_order');
   assert.equal(sanitized.immediateActions[1].quantity, 150);
+  assert.equal(sanitized.immediateActions[2].medicineId, 'MED-C9001');
 });
 
 test('sanitizeDecisionBrief validates rootCauseAnalysis priorities and strips control characters', () => {
