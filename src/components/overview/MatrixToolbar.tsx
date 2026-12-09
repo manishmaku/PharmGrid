@@ -100,13 +100,21 @@ export const MatrixToolbar: React.FC<MatrixToolbarProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    const text = await file.text();
-    const res = onImportInventory(text);
-    if (res.ok) {
-      setStatusMsg({ ok: true, text: `Loaded ${res.count} rows` });
-      onChangeFilter('all');
-    } else {
-      setStatusMsg({ ok: false, text: res.error });
+    if (file.size > 2_000_000) {
+      setStatusMsg({ ok: false, text: 'File exceeds the 2 MB import limit.' });
+      return;
+    }
+    try {
+      const text = await file.text();
+      const res = onImportInventory(text);
+      if (res.ok) {
+        setStatusMsg({ ok: true, text: `Loaded ${res.count} rows` });
+        onChangeFilter('all');
+      } else {
+        setStatusMsg({ ok: false, text: res.error });
+      }
+    } catch {
+      setStatusMsg({ ok: false, text: 'Unable to read the selected file.' });
     }
   };
 

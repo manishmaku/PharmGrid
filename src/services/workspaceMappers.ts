@@ -138,3 +138,46 @@ export function mapRemoteAuditLog(id: string, data: Record<string, unknown>): Au
     summary: String(data.summary ?? ''),
   };
 }
+
+export function toFacilityPayload(fac: Facility, ownerId: string) {
+  return {
+    code: clampStr(fac.code, 1, 60, fac.id),
+    name: clampStr(fac.name, 1, 120, fac.code),
+    coldChainCapable: Boolean(fac.coldChainCapable),
+    ownerId,
+  };
+}
+
+export function toMedicinePayload(med: Medicine, ownerId: string) {
+  return {
+    name: clampStr(med.name, 1, 140, 'Medicine'),
+    unit: clampStr(med.unit, 1, 32, 'units'),
+    storage: med.storage === '2-8°C Refrigerated' ? '2-8°C Refrigerated' : '15-25°C Ambient',
+    safetyBufferDays: clampNum(Math.round(med.safetyBufferDays), 5, 30),
+    unitCostUsd: clampNum(med.unitCostUsd, 0, 50000),
+    leadTimeDays: clampNum(Math.round(med.leadTimeDays), 1, 60),
+    ownerId,
+  };
+}
+
+export function toBatchPayload(item: InventoryBatch, updatedBy: string, recalled = false) {
+  return {
+    facilityId: safeId(item.facilityId, 'FAC'),
+    medicineId: safeId(item.medicineId, 'MED'),
+    lotNumber: clampStr(item.lotNumber, 1, 64, 'LOT-1'),
+    quantity: clampNum(Math.round(item.quantity), 0, 100000),
+    daysUntilExpiry: clampNum(Math.round(item.daysUntilExpiry), -365, 3650),
+    recalled,
+    updatedBy,
+  };
+}
+
+export function toConsumptionPayload(facilityId: string, medicineId: string, dailyBurnRate: number, updatedBy: string) {
+  return {
+    facilityId: safeId(facilityId, 'FAC'),
+    medicineId: safeId(medicineId, 'MED'),
+    dailyBurnRate: clampNum(dailyBurnRate, 0.1, 500),
+    updatedBy,
+  };
+}
+

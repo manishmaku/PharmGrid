@@ -6,13 +6,15 @@ import {
   formatErrorResponse,
   isTransientAiOverload,
   parseModelJsonSafe,
+  type AiModelsClient,
 } from '../src/server/app.ts';
 
 async function withServer(
   rateLimitMax: number,
   fn: (baseUrl: string) => Promise<void>,
+  aiClientFactory?: () => AiModelsClient | null,
 ) {
-  const app = createApiApp({ rateLimitMax });
+  const app = createApiApp({ rateLimitMax, aiClientFactory });
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
   const addr = server.address();
@@ -168,11 +170,18 @@ test('formatErrorResponse unwraps raw 503 UNAVAILABLE JSON errors cleanly for us
   assert.equal(formatted.status, 503);
   assert.ok(!formatted.message.includes('{'));
   assert.ok(formatted.message.includes('temporarily busy'));
+
+  assert.equal(formatErrorResponse(new Error('API_KEY_INVALID')).status, 403);
+  assert.equal(formatErrorResponse(new Error('RESOURCE_EXHAUSTED')).status, 429);
+  assert.equal(formatErrorResponse(new SyntaxError('Unexpected token in JSON')).status, 502);
+  assert.equal(formatErrorResponse(new Error('Unexpected upstream crash')).status, 500);
 });
 
 test('parseModelJsonSafe strips markdown fences and unknown /api routes return clean JSON 404', async () => {
   const parsed = parseModelJsonSafe('```json\n{"headline":"Ready","newRules":[]}\n```');
   assert.equal(parsed.headline, 'Ready');
+  assert.throws(() => parseModelJsonSafe('   '), /Empty response/);
+  assert.throws(() => parseModelJsonSafe('[1,2,3]'), /Unexpected response shape/);
 
   await withServer(25, async (baseUrl) => {
     const res = await fetch(`${baseUrl}/api/non-existent`);
@@ -182,4 +191,157 @@ test('parseModelJsonSafe strips markdown fences and unknown /api routes return c
   });
 });
 
+test('AI routes succeed, retry transient 503s onto fallback model, and guard empty or malformed responses', async () => {
+  const validSnapshot = {
+    facilities: [{ id: 'FAC-A', code: 'Clinic A', name: 'Central Clinic' }],
+    inventoryAndForecasts: [
+      { facility: 'Clinic A', medicine: 'Zinc 20mg (MED-C42)', totalUnits: 12, daysOfCover: 3 },
+    ],
+  };
 
+  let callModels: string[] = [];
+  let capturedPrompts: string[] = [];
+  const stubClient: AiModelsClient = {
+    models: {
+      generateContent: (async (params: { model: string; contents: string }) => {
+        callModels.push(params.model);
+        capturedPrompts.push(String(params.contents));
+        if (callModels.length <= 2) {
+          throw new Error('503 UNAVAILABLE');
+        }
+        if (String(params.contents).includes('rootCauseAnalysis') || String(params.contents).includes('Active Simulation Scenario')) {
+          return {
+            text: JSON.stringify({
+              headline: 'Clinic A needs Zinc soon',
+              executiveSummary: 'Move stock from Clinic B.',
+              rootCauseAnalysis: [
+                {
+                  medicineName: 'Zinc 20mg',
+                  affectedFacilities: ['Clinic A'],
+                  whyShortageOccurs: 'Only 3 days left.',
+                  recommendedAction: 'Send 20 packs.',
+                  riskReductionImpact: 'Covers 15 days.',
+                  priority: 'Critical',
+                },
+              ],
+              redistributionGuidance: 'Transfer oldest batch first.',
+              procurementGuidance: 'Order 100 units.',
+              confidenceNotes: 'Based on 14-day averages.',
+            }),
+          };
+        }
+        if (String(params.contents).includes('<user_command>')) {
+          return {
+            text: JSON.stringify({
+              explanation: 'Added Zinc threshold rule.',
+              newRules: [
+                {
+                  label: 'Reorder Zinc below 7 days',
+                  medicineId: 'MED-C42',
+                  triggerDaysLeft: 7,
+                  policy: 'transfer_then_order',
+                },
+              ],
+              immediateActions: [{ type: 'place_order', medicineId: 'MED-C42', quantity: 60 }],
+            }),
+          };
+        }
+        return { text: 'Clinic A has 3 days of Zinc left.' };
+      }) as never,
+    },
+  };
+
+  await withServer(25, async (baseUrl) => {
+    const briefRes = await fetch(`${baseUrl}/api/ai/decision-brief`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scenarioLabel: 'Monsoon', snapshot: validSnapshot }),
+    });
+    assert.equal(briefRes.status, 200);
+    const briefBody = (await briefRes.json()) as { headline: string; generatedAt: string };
+    assert.equal(briefBody.headline, 'Clinic A needs Zinc soon');
+    assert.ok(briefBody.generatedAt);
+    assert.deepEqual(callModels, ['gemini-4-hydrogen', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+
+    const askRes = await fetch(`${baseUrl}/api/ai/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: 'How much Zinc is left?', snapshot: validSnapshot }),
+    });
+    assert.equal(askRes.status, 200);
+    const askBody = (await askRes.json()) as { answer: string };
+    assert.equal(askBody.answer, 'Clinic A has 3 days of Zinc left.');
+
+    const cmdRes = await fetch(`${baseUrl}/api/ai/agent-command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command: 'Keep Zinc stocked', snapshot: validSnapshot }),
+    });
+    assert.equal(cmdRes.status, 200);
+    const cmdBody = (await cmdRes.json()) as { newRules: Array<{ medicineId: string }> };
+    assert.equal(cmdBody.newRules[0].medicineId, 'MED-C42');
+    assert.ok(capturedPrompts.some((p) => p.includes('Zinc 20mg (MED-C42)')));
+  }, () => stubClient);
+
+  const emptyClient: AiModelsClient = {
+    models: {
+      generateContent: (async () => ({ text: '   ' })) as never,
+    },
+  };
+  await withServer(25, async (baseUrl) => {
+    const emptyAskRes = await fetch(`${baseUrl}/api/ai/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: 'Status check?', snapshot: validSnapshot }),
+    });
+    assert.equal(emptyAskRes.status, 503);
+  }, () => emptyClient);
+});
+
+
+
+test('Shared distributed RateLimitStore enforces limit across multiple server instances', async () => {
+  const { createInMemoryRateLimitStore } = await import('../src/server/rateLimitStore.ts');
+  const sharedStore = createInMemoryRateLimitStore();
+
+  const appA = createApiApp({ rateLimitMax: 2, rateLimitStore: sharedStore });
+  const appB = createApiApp({ rateLimitMax: 2, rateLimitStore: sharedStore });
+  const serverA = http.createServer(appA);
+  const serverB = http.createServer(appB);
+
+  await new Promise<void>((r) => serverA.listen(0, '127.0.0.1', () => r()));
+  await new Promise<void>((r) => serverB.listen(0, '127.0.0.1', () => r()));
+
+  const portA = (serverA.address() as { port: number }).port;
+  const portB = (serverB.address() as { port: number }).port;
+
+  try {
+    const healthRes = await fetch(`http://127.0.0.1:${portA}/api/health`);
+    const healthBody = (await healthRes.json()) as { ok: boolean; rateLimitStore: string };
+    assert.equal(healthBody.ok, true);
+    assert.equal(healthBody.rateLimitStore, 'memory');
+
+    await fetch(`http://127.0.0.1:${portA}/api/ai/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: 'One', snapshot: {} }),
+    });
+    const res2 = await fetch(`http://127.0.0.1:${portB}/api/ai/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: 'Two', snapshot: {} }),
+    });
+    assert.notEqual(res2.status, 429);
+
+    const res3 = await fetch(`http://127.0.0.1:${portA}/api/ai/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: 'Three', snapshot: {} }),
+    });
+    assert.equal(res3.status, 429);
+    assert.ok(res3.headers.get('retry-after'));
+  } finally {
+    await new Promise<void>((r) => serverA.close(() => r()));
+    await new Promise<void>((r) => serverB.close(() => r()));
+  }
+});

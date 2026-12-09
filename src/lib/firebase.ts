@@ -5,49 +5,18 @@ import {
   signInWithPopup,
   signOut,
   type Auth,
+  type UserCredential,
 } from 'firebase/auth';
 import {
   doc,
   getDocFromServer,
   getFirestore,
+  initializeFirestore,
   type Firestore,
 } from 'firebase/firestore';
+import { activeFirebaseConfig, isFirebaseConfigured } from './firebaseConfig';
 
-export interface FirebaseClientConfig {
-  projectId: string;
-  appId?: string;
-  apiKey: string;
-  authDomain?: string;
-  firestoreDatabaseId: string;
-  storageBucket?: string;
-  messagingSenderId?: string;
-}
-
-declare const __PHARMGRID_FIREBASE_CONFIG__: FirebaseClientConfig | null | undefined;
-
-function readFirebaseClientConfig(): FirebaseClientConfig | null {
-  const buildInjected =
-    typeof __PHARMGRID_FIREBASE_CONFIG__ !== 'undefined' ? __PHARMGRID_FIREBASE_CONFIG__ : null;
-  if (buildInjected?.projectId && buildInjected?.apiKey) {
-    return buildInjected;
-  }
-
-  const metaEnv = (import.meta as { env?: Record<string, string | undefined> }).env;
-  if (!metaEnv) return null;
-  const projectId = (metaEnv.VITE_FIREBASE_PROJECT_ID || '').trim();
-  const apiKey = (metaEnv.VITE_FIREBASE_API_KEY || '').trim();
-  if (!projectId || !apiKey) return null;
-
-  return {
-    projectId,
-    apiKey,
-    firestoreDatabaseId: (metaEnv.VITE_FIREBASE_DATABASE_ID || '(default)').trim(),
-    appId: metaEnv.VITE_FIREBASE_APP_ID,
-    authDomain: metaEnv.VITE_FIREBASE_AUTH_DOMAIN || `${projectId}.firebaseapp.com`,
-    storageBucket: metaEnv.VITE_FIREBASE_STORAGE_BUCKET || `${projectId}.firebasestorage.app`,
-    messagingSenderId: metaEnv.VITE_FIREBASE_MESSAGING_SENDER_ID,
-  };
-}
+export { isFirebaseConfigured };
 
 export enum OperationType {
   CREATE = 'create',
@@ -75,37 +44,56 @@ export interface FirestoreErrorInfo {
   };
 }
 
-const firebaseConfig = readFirebaseClientConfig();
-
-const hasValidConfig = Boolean(
-  firebaseConfig &&
-    firebaseConfig.projectId &&
-    firebaseConfig.projectId !== 'remixed-project-id' &&
-    firebaseConfig.apiKey &&
-    firebaseConfig.firestoreDatabaseId,
-);
-
 let appInstance: FirebaseApp | null = null;
 let authInstance: Auth | null = null;
 let dbInstance: Firestore | null = null;
+let initErrorMessage: string | null = null;
 
-if (hasValidConfig && firebaseConfig) {
-  appInstance = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
-  authInstance = getAuth(appInstance);
-  dbInstance = getFirestore(appInstance, firebaseConfig.firestoreDatabaseId);
+if (isFirebaseConfigured && activeFirebaseConfig) {
+  try {
+    appInstance = getApps().length > 0 ? getApps()[0] : initializeApp(activeFirebaseConfig);
+    authInstance = getAuth(appInstance);
+    const databaseId =
+      activeFirebaseConfig.firestoreDatabaseId &&
+      activeFirebaseConfig.firestoreDatabaseId !== '(default)'
+        ? activeFirebaseConfig.firestoreDatabaseId
+        : undefined;
+    try {
+      dbInstance = initializeFirestore(
+        appInstance,
+        { experimentalAutoDetectLongPolling: true },
+        databaseId,
+      );
+    } catch {
+      dbInstance = databaseId
+        ? getFirestore(appInstance, databaseId)
+        : getFirestore(appInstance);
+    }
+  } catch (err) {
+    initErrorMessage =
+      err instanceof Error ? err.message : 'Unable to initialize Firebase client configuration.';
+    appInstance = null;
+    authInstance = null;
+    dbInstance = null;
+  }
 }
 
-export const isFirebaseConfigured = hasValidConfig;
 export const firebaseApp = appInstance;
 export const auth = authInstance;
 export const db = dbInstance;
+
+export function getFirebaseInitError(): string | null {
+  return initErrorMessage;
+}
 
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null,
+  currentUserOverride?: Auth['currentUser'] | null,
 ): never {
-  const currentUser = auth?.currentUser ?? null;
+  const currentUser =
+    currentUserOverride !== undefined ? currentUserOverride : (auth?.currentUser ?? null);
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -118,7 +106,7 @@ export function handleFirestoreError(
         currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
-        })) || [],
+        })) ?? [],
     },
     operationType,
     path,
@@ -127,31 +115,67 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-async function testConnection() {
-  if (!db) return;
+function isUnreachableFirestoreError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const msg = error.message.toLowerCase();
+  return (
+    msg.includes('the client is offline') ||
+    msg.includes('unavailable') ||
+    msg.includes('api-key-not-valid') ||
+    msg.includes('invalid-api-key') ||
+    msg.includes('network-request-failed')
+  );
+}
+
+export async function verifyFirestoreConnection(
+  targetDb: Firestore | null = db,
+  probeFn: (database: Firestore) => Promise<unknown> = (database) =>
+    getDocFromServer(doc(database, 'test', 'connection')),
+  onLineOverride?: boolean,
+): Promise<string | null> {
+  if (initErrorMessage) return initErrorMessage;
+  if (!targetDb) return null;
+  const isOnline =
+    onLineOverride !== undefined
+      ? onLineOverride
+      : typeof navigator === 'undefined' || navigator.onLine !== false;
+  if (!isOnline) {
+    return null;
+  }
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    await probeFn(targetDb);
+    return null;
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+    if (isUnreachableFirestoreError(error)) {
+      initErrorMessage =
+        'Cloud Firestore could not be reached. Verify your Firebase web settings or continue using Local Mode.';
+      console.warn(initErrorMessage);
+      return initErrorMessage;
     }
+    return null;
   }
 }
 
 if (typeof window !== 'undefined' && db) {
-  void testConnection();
+  void verifyFirestoreConnection().catch(() => {});
 }
 
-export async function signInWithGooglePopup() {
-  if (!auth) {
+export async function signInWithGooglePopup(
+  authOverride: Auth | null = auth,
+  popupFn: typeof signInWithPopup = signInWithPopup,
+): Promise<UserCredential> {
+  if (!authOverride) {
     throw new Error('Firebase Auth is not configured in this environment.');
   }
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
-  return signInWithPopup(auth, provider);
+  return popupFn(authOverride, provider);
 }
 
-export async function signOutStaff() {
-  if (!auth) return;
-  await signOut(auth);
+export async function signOutStaff(
+  authOverride: Auth | null = auth,
+  signOutFn: typeof signOut = signOut,
+): Promise<void> {
+  if (!authOverride) return;
+  await signOutFn(authOverride);
 }

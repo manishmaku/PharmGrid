@@ -1,4 +1,5 @@
 import type { Request, Response, NextFunction } from 'express';
+import { createEnvRateLimitStore, type RateLimitStore } from './rateLimitStore.ts';
 
 export interface ValidatedSnapshot {
   facilities: Array<{ id?: string; code?: string; name?: string; beds?: number }>;
@@ -161,7 +162,7 @@ export function securityHeadersMiddleware(
   // Iframe-compatible Content Security Policy (permits AI Studio preview & Firebase Auth popup)
   res.setHeader(
     'Content-Security-Policy',
-    `default-src 'self'; ${scriptSrc}; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://lh3.googleusercontent.com; connect-src 'self' ws: wss: https://*.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://www.googleapis.com; frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; form-action 'self'; object-src 'none'; base-uri 'self'`,
+    `default-src 'self'; ${scriptSrc}; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://lh3.googleusercontent.com; media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self' ws: wss: https://*.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://www.googleapis.com; frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; form-action 'self'; object-src 'none'; base-uri 'self'`,
   );
   if (req.path.startsWith('/api/')) {
     res.setHeader('Cache-Control', 'no-store');
@@ -181,36 +182,33 @@ export function requireJsonContentType(
   next();
 }
 
-export function createRateLimiter(options: { windowMs: number; maxRequests: number }) {
-  const hits = new Map<string, { count: number; resetAt: number }>();
+export function createRateLimiter(options: {
+  windowMs: number;
+  maxRequests: number;
+  store?: RateLimitStore;
+}) {
+  const store = options.store ?? createEnvRateLimitStore();
 
-  return (req: Request, res: Response, next: NextFunction): void => {
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     const ip = req.ip || req.socket.remoteAddress || 'unknown';
-    const now = Date.now();
-    const record = hits.get(ip);
+    try {
+      const decision = await store.increment(ip, options.windowMs);
+      const remaining = Math.max(0, options.maxRequests - decision.count);
+      res.setHeader('RateLimit-Limit', String(options.maxRequests));
+      res.setHeader('RateLimit-Remaining', String(remaining));
 
-    if (!record || now > record.resetAt) {
-      hits.set(ip, { count: 1, resetAt: now + options.windowMs });
-      if (hits.size > 500) {
-        for (const [key, val] of hits.entries()) {
-          if (now > val.resetAt) hits.delete(key);
-        }
+      if (decision.count > options.maxRequests) {
+        res.setHeader('Retry-After', String(decision.retryAfterSec));
+        res.status(429).json({
+          error: `Too many AI requests. Please wait ${decision.retryAfterSec} seconds before trying again.`,
+        });
+        return;
       }
+
       next();
-      return;
+    } catch {
+      next();
     }
-
-    if (record.count >= options.maxRequests) {
-      const retryAfterSec = Math.max(1, Math.ceil((record.resetAt - now) / 1000));
-      res.setHeader('Retry-After', String(retryAfterSec));
-      res.status(429).json({
-        error: `Too many AI requests. Please wait ${retryAfterSec} seconds before trying again.`,
-      });
-      return;
-    }
-
-    record.count += 1;
-    next();
   };
 }
 

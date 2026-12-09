@@ -10,7 +10,6 @@ import {
   processOrderArrivals,
 } from '../engine/agentEngine';
 import type {
-  AgentCommandPlan,
   AgentLogEntry,
   AgentRule,
   AuditLogEntry,
@@ -21,7 +20,7 @@ import type {
   OrderedProcurementRecord,
   ResolvedTransferRecord,
 } from '../types/supply';
-import { nextUiId } from './useSupplyState';
+import { fetchAiAgentCommand, nextUiId } from '../engine/supplyStateHelpers';
 
 interface UseSupplyAgentParams {
   facilities: Facility[];
@@ -43,6 +42,11 @@ interface UseSupplyAgentParams {
   setAgentLogs: React.Dispatch<React.SetStateAction<AgentLogEntry[]>>;
   setStatusMessage: (msg: string) => void;
   buildNetworkSnapshot: () => Record<string, unknown>;
+  onCloudSync?: {
+    pushWorkspacePatch: (patch: { simulatedDay?: number; agentEnabled?: boolean }) => void;
+    pushBatchChange: (batch: InventoryBatch) => void;
+    pushAuditEntry: (entry: AuditLogEntry, simulatedDay: number) => void;
+  };
 }
 
 export function useSupplyAgent(params: UseSupplyAgentParams) {
@@ -66,11 +70,25 @@ export function useSupplyAgent(params: UseSupplyAgentParams) {
     setAgentLogs,
     setStatusMessage,
     buildNetworkSnapshot,
+    onCloudSync,
   } = params;
 
   const [isRunningCommand, setIsRunningCommand] = useState(false);
   const [commandError, setCommandError] = useState<string | null>(null);
   const [lastCommandNote, setLastCommandNote] = useState<string | null>(null);
+
+  const syncChangedBatches = (prevList: InventoryBatch[], nextList: InventoryBatch[], day: number, audits: AuditLogEntry[] = []) => {
+    if (!onCloudSync) return;
+    const prevQtyMap = new Map(prevList.map((b) => [b.id, b.quantity]));
+    for (const b of nextList) {
+      if (prevQtyMap.get(b.id) !== b.quantity) {
+        onCloudSync.pushBatchChange(b);
+      }
+    }
+    for (const a of audits) {
+      onCloudSync.pushAuditEntry(a, day);
+    }
+  };
 
   const runAutopilotEvaluation = (
     targetBatches: InventoryBatch[],
@@ -96,9 +114,10 @@ export function useSupplyAgent(params: UseSupplyAgentParams) {
     setOrderedPOs(result.newOrderedPOs);
 
     const combinedLogs = [...result.newLogs, ...extraLogs];
+    let auditAdditions: AuditLogEntry[] = [];
     if (combinedLogs.length > 0) {
       setAgentLogs((prev) => [...combinedLogs, ...prev]);
-      const auditAdditions: AuditLogEntry[] = combinedLogs.map((l) => ({
+      auditAdditions = combinedLogs.map((l) => ({
         id: `AUD-${l.id}`,
         timestamp: l.timestamp,
         actor: 'Supply Agent',
@@ -108,12 +127,14 @@ export function useSupplyAgent(params: UseSupplyAgentParams) {
       setAuditLog((prev) => [...auditAdditions, ...prev]);
       setStatusMessage(`${combinedLogs.length} action(s) completed.`);
     }
+    syncChangedBatches(batches, result.updatedBatches, targetDay, auditAdditions);
 
     return { ...result, combinedLogs };
   };
 
   const handleToggleAgentMode = (enabled: boolean) => {
     setAgentEnabled(enabled);
+    onCloudSync?.pushWorkspacePatch({ agentEnabled: enabled });
     if (enabled) {
       const res = runAutopilotEvaluation(
         batches,
@@ -150,6 +171,7 @@ export function useSupplyAgent(params: UseSupplyAgentParams) {
     });
 
     setSimulatedDay(nextDay);
+    onCloudSync?.pushWorkspacePatch({ simulatedDay: nextDay });
 
     if (agentEnabled) {
       const res = runAutopilotEvaluation(
@@ -168,6 +190,7 @@ export function useSupplyAgent(params: UseSupplyAgentParams) {
     } else {
       setBatches(arrival.updatedBatches);
       setOrderedPOs(arrival.remainingOrderedPOs);
+      syncChangedBatches(batches, arrival.updatedBatches, nextDay);
       if (arrival.deliveryLogs.length > 0) {
         setAgentLogs((prev) => [...arrival.deliveryLogs, ...prev]);
       }
@@ -214,29 +237,7 @@ export function useSupplyAgent(params: UseSupplyAgentParams) {
     setIsRunningCommand(true);
     setCommandError(null);
     try {
-      const res = await fetch('/api/ai/agent-command', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          command,
-          snapshot: buildNetworkSnapshot(),
-        }),
-      });
-      const rawText = await res.text();
-      if (!rawText || !rawText.trim()) {
-        throw new Error('Agent service returned an empty reply. Please tap Retry.');
-      }
-      let data: Partial<AgentCommandPlan> & { error?: string };
-      try {
-        data = JSON.parse(rawText) as Partial<AgentCommandPlan> & { error?: string };
-      } catch {
-        throw new Error('Agent service reply could not be read. Please tap Retry.');
-      }
-      if (!res.ok) {
-        throw new Error(data.error || 'Unable to process agent command.');
-      }
-
-      const plan = data as AgentCommandPlan;
+      const plan = await fetchAiAgentCommand(command, buildNetworkSnapshot());
       const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
       let workingRules = [...agentRules];
@@ -384,9 +385,25 @@ export function useSupplyAgent(params: UseSupplyAgentParams) {
       setBatches(workingBatches);
       setResolvedTransfers(workingResolved);
       setOrderedPOs(workingOrders);
+      let cmdAudit: AuditLogEntry[] = [];
       if (commandLogs.length > 0) {
         setAgentLogs((prev) => [...commandLogs, ...prev]);
+        cmdAudit = commandLogs.map((l) => ({
+          id: `AUD-${l.id}`,
+          timestamp: l.timestamp,
+          actor: 'Agent Command',
+          actionType: l.actionSummary.includes('Ordered') ? 'procurement_approved' : 'transfer_approved',
+          summary: l.actionSummary,
+        }));
+        setAuditLog((prev) => [...cmdAudit, ...prev]);
       }
+      if (nextAutopilotState !== agentEnabled || nextDay !== simulatedDay) {
+        onCloudSync?.pushWorkspacePatch({
+          agentEnabled: nextAutopilotState,
+          simulatedDay: nextDay,
+        });
+      }
+      syncChangedBatches(batches, workingBatches, nextDay, cmdAudit);
       setLastCommandNote(plan.explanation);
       setStatusMessage(plan.explanation);
     } catch (err) {

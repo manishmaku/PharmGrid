@@ -2,7 +2,7 @@ import React, { useCallback, useRef, useState } from 'react';
 import { Cloud, CloudOff, Copy, Check, LogIn, LogOut, Users, X } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { useDialogFocusTrap } from '../../hooks/useDialogFocusTrap';
-import type { WorkspaceMetadata } from '../../services/clinicCloudSync';
+import type { WorkspaceMetadata } from '../../services/workspaceMappers';
 
 interface CloudSyncModalProps {
   isConfigured: boolean;

@@ -424,6 +424,13 @@ test('All primary views and drawers render valid accessible markup without throw
     }),
   );
   assert.equal(unconfiguredCloudHtml, '');
+
+  // Accessibility assertions across rendered views and modals
+  assert.ok(overviewHtml.includes('<table'));
+  assert.ok(overviewHtml.includes('aria-label='));
+  assert.ok(drawerHtml.includes('aria-modal="true"'));
+  assert.ok(aiPopulatedHtml.includes('role="alert"') || agentHtml.includes('role="alert"'));
+  assert.ok(signedOutCloudHtml.includes('aria-haspopup="dialog"'));
 });
 
 

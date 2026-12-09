@@ -1,5 +1,6 @@
 import type {
   AIDecisionBrief,
+  AgentCommandPlan,
   InventoryBatch,
   OrderedProcurementRecord,
   ProcurementRecommendation,
@@ -116,18 +117,41 @@ export function mergeProcurementWithOverrides(
   });
 }
 
+export async function fetchJsonWithTimeout<T>(
+  url: string,
+  payload: unknown,
+  timeoutMs = 20_000,
+): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    const parsed = await readJsonSafely<T>(res);
+    if (!parsed.ok) throw new Error(parsed.error);
+    return parsed.data;
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('AI request took too long to respond. Please tap Retry.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function fetchAiDecisionBrief(
   scenarioLabel: string,
   snapshot: unknown,
 ): Promise<AIDecisionBrief> {
-  const res = await fetch('/api/ai/decision-brief', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ scenarioLabel, snapshot }),
+  return fetchJsonWithTimeout<AIDecisionBrief>('/api/ai/decision-brief', {
+    scenarioLabel,
+    snapshot,
   });
-  const parsed = await readJsonSafely<AIDecisionBrief>(res);
-  if (!parsed.ok) throw new Error(parsed.error);
-  return parsed.data;
 }
 
 export async function fetchAiQuestionAnswer(
@@ -135,12 +159,20 @@ export async function fetchAiQuestionAnswer(
   scenarioLabel: string,
   snapshot: unknown,
 ): Promise<string> {
-  const res = await fetch('/api/ai/ask', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ question, scenarioLabel, snapshot }),
+  const data = await fetchJsonWithTimeout<{ answer?: string }>('/api/ai/ask', {
+    question,
+    scenarioLabel,
+    snapshot,
   });
-  const parsed = await readJsonSafely<{ answer?: string }>(res);
-  if (!parsed.ok) throw new Error(parsed.error);
-  return parsed.data.answer ?? '';
+  return data.answer ?? '';
+}
+
+export async function fetchAiAgentCommand(
+  command: string,
+  snapshot: unknown,
+): Promise<AgentCommandPlan> {
+  return fetchJsonWithTimeout<AgentCommandPlan>('/api/ai/agent-command', {
+    command,
+    snapshot,
+  });
 }

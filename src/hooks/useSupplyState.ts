@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   SCENARIO_PRESETS,
   applyTransferToBatches,
@@ -23,22 +23,18 @@ import {
 } from '../engine/weatherDemandEngine';
 import { createDefaultAgentRules } from '../engine/agentEngine';
 import { parseInventoryImport } from '../engine/csvImport';
-import {
-  clearSupplyState,
-  loadSupplyState,
-  saveSupplyState,
-} from '../store/supplyStore';
+import { clearSupplyState, loadSupplyState } from '../store/supplyStore';
 import {
   applyBarcodeScanToBatches,
-  fetchAiDecisionBrief,
-  fetchAiQuestionAnswer,
   mergeProcurementWithOverrides,
   mergeTransfersWithOverrides,
   nextUiId,
 } from '../engine/supplyStateHelpers';
 import { useCloudWorkspace } from './useCloudWorkspace';
+import { useUndoHistory } from './useUndoHistory';
+import { useDebouncedSupplyStorage } from './useDebouncedSupplyStorage';
+import { useSupplyAi } from './useSupplyAi';
 import type {
-  AIDecisionBrief,
   AgentLogEntry,
   AgentRule,
   AuditLogEntry,
@@ -51,7 +47,6 @@ import type {
   SeasonCondition,
   StorageCondition,
   SupplierSplitRatio,
-  UndoActionSnapshot,
 } from '../types/supply';
 
 export { nextUiId };
@@ -94,12 +89,7 @@ export function useSupplyState() {
   const [agentLogs, setAgentLogs] = useState<AgentLogEntry[]>(initial.agentLogs ?? []);
   const [statusMessage, setStatusMessage] = useState<string>('');
 
-  const [undoSnapshot, setUndoSnapshot] = useState<UndoActionSnapshot | null>(null);
-  const undoTimerRef = useRef<number | null>(null);
-
-  const [aiBrief, setAiBrief] = useState<AIDecisionBrief | null>(null);
-  const [isLoadingBrief, setIsLoadingBrief] = useState(false);
-  const [briefError, setBriefError] = useState<string | null>(null);
+  const { undoSnapshot, queueUndoSnapshot, dismissUndoSnapshot } = useUndoHistory();
 
   const cloud = useCloudWorkspace({
     getSnapshotForSeed: () => ({
@@ -131,19 +121,9 @@ export function useSupplyState() {
     },
   });
 
-  useEffect(() => {
-    return () => {
-      if (undoTimerRef.current !== null) {
-        window.clearTimeout(undoTimerRef.current);
-      }
-    };
-  }, []);
-
-  const latestPersistRef = useRef<Parameters<typeof saveSupplyState>[0] | null>(null);
-
-  useEffect(() => {
-    const payload: Parameters<typeof saveSupplyState>[0] = {
-      schemaVersion: 1,
+  const persistedPayload = useMemo(
+    () => ({
+      schemaVersion: 1 as const,
       scenarioId,
       seasonId,
       simulatedDay,
@@ -160,43 +140,27 @@ export function useSupplyState() {
       agentEnabled,
       agentRules,
       agentLogs,
-    };
-    latestPersistRef.current = payload;
-    const timer = window.setTimeout(() => {
-      saveSupplyState(payload);
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [
-    scenarioId,
-    seasonId,
-    simulatedDay,
-    globalSafetyBufferDays,
-    recalledLotNumbers,
-    supplierSplits,
-    facilitiesState,
-    batches,
-    consumption,
-    medicinesState,
-    resolvedTransfers,
-    orderedPOs,
-    auditLog,
-    agentEnabled,
-    agentRules,
-    agentLogs,
-  ]);
-
-  useEffect(() => {
-    const flushState = () => {
-      if (latestPersistRef.current) {
-        saveSupplyState(latestPersistRef.current);
-      }
-    };
-    window.addEventListener('beforeunload', flushState);
-    return () => {
-      flushState();
-      window.removeEventListener('beforeunload', flushState);
-    };
-  }, []);
+    }),
+    [
+      scenarioId,
+      seasonId,
+      simulatedDay,
+      globalSafetyBufferDays,
+      recalledLotNumbers,
+      supplierSplits,
+      facilitiesState,
+      batches,
+      consumption,
+      medicinesState,
+      resolvedTransfers,
+      orderedPOs,
+      auditLog,
+      agentEnabled,
+      agentRules,
+      agentLogs,
+    ],
+  );
+  useDebouncedSupplyStorage(persistedPayload, 250);
 
   const effectiveMedicines = useMemo(
     () => medicinesState.map((m) => ({ ...m, safetyBufferDays: globalSafetyBufferDays })),
@@ -256,28 +220,42 @@ export function useSupplyState() {
 
   const activeScenario = SCENARIO_PRESETS.find((s) => s.id === scenarioId) ?? SCENARIO_PRESETS[0];
 
-  const dismissUndoSnapshot = () => {
-    if (undoTimerRef.current !== null) {
-      window.clearTimeout(undoTimerRef.current);
-      undoTimerRef.current = null;
-    }
-    setUndoSnapshot(null);
+  const buildNetworkSnapshot = () =>
+    serializeNetworkSnapshot({
+      facilities: facilitiesState,
+      medicines: effectiveMedicines,
+      forecasts,
+      expiryRisks,
+      transfers,
+      procurement,
+    });
+
+  const { aiBrief, isLoadingBrief, briefError, resetAiState, requestAIAnalysis, askQuestion } =
+    useSupplyAi(
+      () => `${activeScenario.label} · ${weatherReport.seasonLabel}`,
+      buildNetworkSnapshot,
+      setStatusMessage,
+    );
+
+  const appendAuditEntry = (
+    actor: string,
+    actionType: AuditLogEntry['actionType'],
+    summaryText: string,
+  ) => {
+    const entry: AuditLogEntry = {
+      id: nextUiId('AUD'),
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      actor,
+      actionType,
+      summary: summaryText,
+    };
+    setAuditLog((prev) => [entry, ...prev]);
+    cloud.pushAuditEntry(entry, simulatedDay);
   };
 
-  const queueUndoSnapshot = (label: string) => {
-    dismissUndoSnapshot();
-    setUndoSnapshot({
-      id: nextUiId('UNDO'),
-      label,
-      batches: batches.map((b) => ({ ...b })),
-      resolvedTransfers: { ...resolvedTransfers },
-      orderedPOs: { ...orderedPOs },
-      auditLog: [...auditLog],
-    });
-    undoTimerRef.current = window.setTimeout(() => {
-      setUndoSnapshot(null);
-      undoTimerRef.current = null;
-    }, 5000);
+  const handleSetSafetyBufferDays = (days: number) => {
+    setGlobalSafetyBufferDays(days);
+    cloud.pushWorkspacePatch({ globalSafetyBufferDays: days });
   };
 
   const handleUndoLastAction = () => {
@@ -314,8 +292,7 @@ export function useSupplyState() {
 
     setSimulatedDay(0);
     setAgentLogs([]);
-    setAiBrief(null);
-    setBriefError(null);
+    resetAiState();
     const presetLabel = SCENARIO_PRESETS.find((p) => p.id === newScenarioId)?.label ?? newScenarioId;
     setStatusMessage(`Loaded: ${presetLabel}`);
   };
@@ -333,21 +310,15 @@ export function useSupplyState() {
     for (const c of shifted) {
       cloud.pushConsumptionChange(c.facilityId, c.medicineId, c.dailyBurnRate);
     }
-    const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    const auditEntry: AuditLogEntry = {
-      id: nextUiId('AUD'),
-      timestamp: nowTime,
-      actor: 'Weather AI',
-      actionType: 'simulation_updated',
-      summary: `Applied ${SEASON_PROFILES[nextSeason].label} seasonal demand shifts`,
-    };
-    setAuditLog((prev) => [auditEntry, ...prev]);
-    cloud.pushAuditEntry(auditEntry, simulatedDay);
+    appendAuditEntry(
+      'Weather AI',
+      'simulation_updated',
+      `Applied ${SEASON_PROFILES[nextSeason].label} seasonal demand shifts`,
+    );
     setStatusMessage(`Applied ${SEASON_PROFILES[nextSeason].label} demand forecast`);
   };
 
   const handleToggleRecallLot = (lotNumber: string) => {
-    const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const isCurrentlyRecalled = recalledLotNumbers.includes(lotNumber);
     setRecalledLotNumbers((prev) =>
       isCurrentlyRecalled ? prev.filter((l) => l !== lotNumber) : [lotNumber, ...prev],
@@ -358,15 +329,7 @@ export function useSupplyState() {
       }
     }
     const actionLabel = isCurrentlyRecalled ? `Cleared recall for ${lotNumber}` : `Recalled cold-chain lot ${lotNumber}`;
-    const auditEntry: AuditLogEntry = {
-      id: nextUiId('AUD'),
-      timestamp: nowTime,
-      actor: 'Fridge Alert',
-      actionType: 'simulation_updated',
-      summary: actionLabel,
-    };
-    setAuditLog((prev) => [auditEntry, ...prev]);
-    cloud.pushAuditEntry(auditEntry, simulatedDay);
+    appendAuditEntry('Fridge Alert', 'simulation_updated', actionLabel);
     setStatusMessage(actionLabel);
   };
 
@@ -384,8 +347,10 @@ export function useSupplyState() {
       return { ok: false, error: 'Barcode clinic or medicine not found.' };
     }
 
-    const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    queueUndoSnapshot(`Scanned ${entry.lotNumber} (${entry.deltaUnits > 0 ? `+${entry.deltaUnits}` : entry.deltaUnits})`);
+    queueUndoSnapshot(
+      `Scanned ${entry.lotNumber} (${entry.deltaUnits > 0 ? `+${entry.deltaUnits}` : entry.deltaUnits})`,
+      { batches, resolvedTransfers, orderedPOs, auditLog },
+    );
     const updatedList = applyBarcodeScanToBatches(batches, entry);
     setBatches(updatedList);
     const touched = updatedList.find(
@@ -396,15 +361,7 @@ export function useSupplyState() {
     }
 
     const summaryText = `QR ${entry.lotNumber}: ${entry.deltaUnits > 0 ? `+${entry.deltaUnits}` : entry.deltaUnits} ${med.unit} @ ${fac.code}`;
-    const auditEntry: AuditLogEntry = {
-      id: nextUiId('AUD'),
-      timestamp: nowTime,
-      actor: 'QR Scanner',
-      actionType: 'simulation_updated',
-      summary: summaryText,
-    };
-    setAuditLog((prev) => [auditEntry, ...prev]);
-    cloud.pushAuditEntry(auditEntry, simulatedDay);
+    appendAuditEntry('QR Scanner', 'simulation_updated', summaryText);
     setStatusMessage(summaryText);
     return { ok: true, summary: summaryText };
   };
@@ -473,7 +430,12 @@ export function useSupplyState() {
     const { updatedBatches, movedQty } = applyTransferToBatches(activeBatches, proposal, finalQty, nextUiId('trf'));
     if (movedQty <= 0) return;
 
-    queueUndoSnapshot(`Sent ${movedQty} ${proposal.unit} · ${proposal.medicineName}`);
+    queueUndoSnapshot(`Sent ${movedQty} ${proposal.unit} · ${proposal.medicineName}`, {
+      batches,
+      resolvedTransfers,
+      orderedPOs,
+      auditLog,
+    });
     setBatches(updatedBatches);
     for (const b of updatedBatches) {
       const prev = batches.find((old) => old.id === b.id);
@@ -493,15 +455,7 @@ export function useSupplyState() {
     }));
 
     const logText = `Sent ${movedQty} ${proposal.unit} · ${proposal.medicineName} (${proposal.fromFacilityCode} → ${proposal.toFacilityCode})`;
-    const auditEntry: AuditLogEntry = {
-      id: nextUiId('AUD'),
-      timestamp: nowTime,
-      actor: cloud.user?.displayName || 'Pharmacist',
-      actionType: 'transfer_approved',
-      summary: logText,
-    };
-    setAuditLog((prev) => [auditEntry, ...prev]);
-    cloud.pushAuditEntry(auditEntry, simulatedDay);
+    appendAuditEntry(cloud.user?.displayName || 'Pharmacist', 'transfer_approved', logText);
     setStatusMessage(logText);
   };
 
@@ -522,10 +476,7 @@ export function useSupplyState() {
     }));
 
     const logText = `Skipped ${proposal.medicineName} (${proposal.fromFacilityCode} → ${proposal.toFacilityCode})`;
-    setAuditLog((prev) => [
-      { id: nextUiId('AUD'), timestamp: nowTime, actor: 'Pharmacist', actionType: 'transfer_declined', summary: logText },
-      ...prev,
-    ]);
+    appendAuditEntry(cloud.user?.displayName || 'Pharmacist', 'transfer_declined', logText);
     setStatusMessage(logText);
   };
 
@@ -535,13 +486,18 @@ export function useSupplyState() {
     const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const split = supplierSplits[poId] ?? '100-0';
 
-    queueUndoSnapshot(`Ordered ${orderQty} ${po.unit} · ${po.medicineName}`);
+    queueUndoSnapshot(`Ordered ${orderQty} ${po.unit} · ${po.medicineName}`, {
+      batches,
+      resolvedTransfers,
+      orderedPOs,
+      auditLog,
+    });
     setOrderedPOs((prev) => ({
       ...prev,
       [poId]: {
         status: 'ordered',
         qty: orderQty,
-        approvedBy: 'Director',
+        approvedBy: cloud.user?.displayName || 'Director',
         updatedAt: nowTime,
         expectedDeliveryDay: simulatedDay + (split === '100-0' ? po.leadTimeDays : Math.max(2, po.leadTimeDays - 2)),
         deliveryFacilityId: po.primaryFacilityId,
@@ -550,46 +506,9 @@ export function useSupplyState() {
 
     const splitNote = split === '100-0' ? `${po.leadTimeDays}d` : `Split ${split}`;
     const logText = `Ordered ${orderQty} ${po.unit} · ${po.medicineName} (${splitNote})`;
-    setAuditLog((prev) => [
-      { id: nextUiId('AUD'), timestamp: nowTime, actor: 'Director', actionType: 'procurement_approved', summary: logText },
-      ...prev,
-    ]);
+    appendAuditEntry(cloud.user?.displayName || 'Director', 'procurement_approved', logText);
     setStatusMessage(logText);
   };
-
-  const buildNetworkSnapshot = () =>
-    serializeNetworkSnapshot({
-      facilities: facilitiesState,
-      medicines: effectiveMedicines,
-      forecasts,
-      expiryRisks,
-      transfers,
-      procurement,
-    });
-
-  const requestAIAnalysis = async () => {
-    setIsLoadingBrief(true);
-    setBriefError(null);
-    try {
-      const brief = await fetchAiDecisionBrief(
-        `${activeScenario.label} · ${weatherReport.seasonLabel}`,
-        buildNetworkSnapshot(),
-      );
-      setAiBrief(brief);
-      setStatusMessage('AI briefing updated.');
-    } catch (err) {
-      setBriefError(err instanceof Error ? err.message : 'Unable to reach AI advisor.');
-    } finally {
-      setIsLoadingBrief(false);
-    }
-  };
-
-  const askQuestion = async (question: string): Promise<string> =>
-    fetchAiQuestionAnswer(
-      question,
-      `${activeScenario.label} · ${weatherReport.seasonLabel}`,
-      buildNetworkSnapshot(),
-    );
 
   return {
     facilities: facilitiesState,
@@ -602,7 +521,7 @@ export function useSupplyState() {
     simulatedDay,
     setSimulatedDay,
     globalSafetyBufferDays,
-    setGlobalSafetyBufferDays,
+    setGlobalSafetyBufferDays: handleSetSafetyBufferDays,
     batches,
     setBatches,
     consumption,

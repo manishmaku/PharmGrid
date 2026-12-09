@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useRef, useState } from 'react';
-import { motion, useReducedMotion } from 'motion/react';
+import { MotionConfig, motion, useReducedMotion } from 'motion/react';
 import {
   Activity,
   CalendarClock,
@@ -86,6 +86,11 @@ export default function App() {
     setAgentLogs: supply.setAgentLogs,
     setStatusMessage: supply.setStatusMessage,
     buildNetworkSnapshot: supply.buildNetworkSnapshot,
+    onCloudSync: {
+      pushWorkspacePatch: supply.cloud.pushWorkspacePatch,
+      pushBatchChange: supply.cloud.pushBatchChange,
+      pushAuditEntry: supply.cloud.pushAuditEntry,
+    },
   });
 
   const switchTab = (tab: NavTab) => {
@@ -134,6 +139,7 @@ export default function App() {
     : [];
 
   return (
+    <MotionConfig reducedMotion="user">
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
       <RestockSplash
         visible={showSplash}
@@ -466,5 +472,6 @@ export default function App() {
         </Suspense>
       )}
     </div>
+    </MotionConfig>
   );
 }

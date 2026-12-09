@@ -11,10 +11,16 @@ import {
   mapRemoteMedicine,
   mapRemoteWorkspace,
   safeId,
+  toBatchPayload,
+  toConsumptionPayload,
+  toFacilityPayload,
+  toMedicinePayload,
 } from '../src/services/workspaceMappers.ts';
 import {
+  fetchAiAgentCommand,
   fetchAiDecisionBrief,
   fetchAiQuestionAnswer,
+  fetchJsonWithTimeout,
   mergeProcurementWithOverrides,
   mergeTransfersWithOverrides,
 } from '../src/engine/supplyStateHelpers.ts';
@@ -29,6 +35,10 @@ import {
   generateProcurementPlan,
   generateTransferProposals,
 } from '../src/engine/supplyEngine.ts';
+import {
+  isValidFirebaseSetting,
+  normalizeFirebaseClientConfig,
+} from '../src/lib/firebaseConfig.ts';
 
 test('safeId, clampStr, clampNum, and generateJoinCode sanitize and bound inputs', () => {
   assert.equal(safeId('WS 123/abc!@', 'WS'), 'WS-123-abc--');
@@ -158,7 +168,64 @@ test('fetchAiDecisionBrief & fetchAiQuestionAnswer return parsed payloads and su
     globalThis.fetch = (async () =>
       new Response(JSON.stringify({ error: 'AI service is busy right now.' }), { status: 503 })) as typeof fetch;
     await assert.rejects(() => fetchAiDecisionBrief('Normal Day', {}), /AI service is busy/);
+
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ explanation: 'Enabled auto mode', newRules: [], immediateActions: [{ type: 'enable_autopilot' }] }), { status: 200 })) as typeof fetch;
+    const cmdPlan = await fetchAiAgentCommand('turn on auto mode', {});
+    assert.equal(cmdPlan.explanation, 'Enabled auto mode');
+
+    globalThis.fetch = (async (_url, init) =>
+      new Promise((_, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      })) as typeof fetch;
+    await assert.rejects(() => fetchJsonWithTimeout('/api/ai/ask', {}, 15), /took too long/);
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test('Firestore payload builders clamp bounds and sanitize values cleanly', () => {
+  const facPayload = toFacilityPayload(FACILITIES[0], 'UID-1');
+  assert.equal(facPayload.ownerId, 'UID-1');
+  assert.equal(typeof facPayload.coldChainCapable, 'boolean');
+
+  const medPayload = toMedicinePayload({ ...MEDICINES[0], safetyBufferDays: 99, leadTimeDays: 0 }, 'UID-1');
+  assert.equal(medPayload.safetyBufferDays, 30);
+  assert.equal(medPayload.leadTimeDays, 1);
+
+  const batchPayload = toBatchPayload(
+    { id: 'B1', facilityId: 'FAC-A', medicineId: 'MED-X', lotNumber: 'LOT-1', quantity: -5, daysUntilExpiry: 30 },
+    'UID-2',
+    true,
+  );
+  assert.equal(batchPayload.quantity, 0);
+  assert.equal(batchPayload.recalled, true);
+
+  const consPayload = toConsumptionPayload('FAC-A', 'MED-X', 9999, 'UID-2');
+  assert.equal(consPayload.dailyBurnRate, 500);
+});
+
+test('Firebase client config validator rejects placeholders and normalizes valid configs', () => {
+  assert.equal(isValidFirebaseSetting('MY_FIREBASE_KEY', 'apiKey'), false);
+  assert.equal(isValidFirebaseSetting('remixed-project-id', 'projectId'), false);
+  assert.equal(normalizeFirebaseClientConfig({ projectId: 'Bad Project!', apiKey: 'test-key-invalid-project-1234' }), null);
+  assert.equal(normalizeFirebaseClientConfig({ projectId: 'my-clinic-123', apiKey: 'short' }), null);
+
+  const valid = normalizeFirebaseClientConfig({
+    projectId: 'my-clinic-123',
+    apiKey: 'fake-test-key-00000000',
+  });
+  assert.deepEqual(valid, {
+    projectId: 'my-clinic-123',
+    apiKey: 'fake-test-key-00000000',
+    firestoreDatabaseId: '(default)',
+    appId: undefined,
+    authDomain: 'my-clinic-123.firebaseapp.com',
+    storageBucket: 'my-clinic-123.firebasestorage.app',
+    messagingSenderId: undefined,
+  });
 });

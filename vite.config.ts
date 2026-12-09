@@ -1,13 +1,28 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
-import fs from 'fs';
-import path from 'path';
-import {defineConfig, loadEnv} from 'vite';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { defineConfig, loadEnv } from 'vite';
+
+const rootDir = path.dirname(fileURLToPath(import.meta.url));
+
+function isValidFirebaseEnvValue(val: string, kind: 'projectId' | 'apiKey'): boolean {
+  if (!val || /^(MY_|YOUR_|REPLACE_|PLACEHOLDER|remixed-project-id)/i.test(val)) {
+    return false;
+  }
+  if (kind === 'projectId') {
+    return /^[a-z0-9-]{4,64}$/.test(val);
+  }
+  return val.length >= 16 && !/\s|["']/.test(val);
+}
 
 function resolveFirebaseClientConfig(env: Record<string, string>) {
   const projectId = (env.VITE_FIREBASE_PROJECT_ID || '').trim();
   const apiKey = (env.VITE_FIREBASE_API_KEY || '').trim();
-  if (!projectId || !apiKey) return null;
+  if (!isValidFirebaseEnvValue(projectId, 'projectId') || !isValidFirebaseEnvValue(apiKey, 'apiKey')) {
+    return null;
+  }
 
   return {
     projectId,
@@ -20,8 +35,8 @@ function resolveFirebaseClientConfig(env: Record<string, string>) {
   };
 }
 
-export default defineConfig(({mode}) => {
-  const env = loadEnv(mode, import.meta.dirname, '');
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, rootDir, '');
   const firebaseClientConfig = resolveFirebaseClientConfig(env);
 
   return {
@@ -38,19 +53,28 @@ export default defineConfig(({mode}) => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(import.meta.dirname, 'dist');
-          const srcAssets = path.resolve(import.meta.dirname, 'src/assets');
+          const distDir = path.resolve(rootDir, 'dist');
+          const srcAssets = path.resolve(rootDir, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
-            fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+            fs.cpSync(srcAssets, distAssets, { recursive: true, force: true });
           }
         },
       },
     ],
     build: {
-      rollupOptions: {
+      rolldownOptions: {
         output: {
-          manualChunks(id) {
+          manualChunks(id: string): string | undefined {
+            if (id.includes('node_modules/@firebase/firestore')) {
+              return 'vendor-firestore';
+            }
+            if (id.includes('node_modules/@firebase/auth')) {
+              return 'vendor-firebase-auth';
+            }
+            if (id.includes('node_modules/firebase') || id.includes('node_modules/@firebase')) {
+              return 'vendor-firebase-core';
+            }
             if (id.includes('node_modules/react') || id.includes('node_modules/react-dom')) {
               return 'vendor-react';
             }
@@ -60,17 +84,18 @@ export default defineConfig(({mode}) => {
             if (id.includes('node_modules/lucide-react')) {
               return 'vendor-icons';
             }
+            return undefined;
           },
         },
       },
     },
     resolve: {
       alias: {
-        '@': path.resolve(import.meta.dirname, '.'),
+        '@': path.resolve(rootDir, '.'),
       },
     },
     server: {
-      hmr: process.env.DISABLE_HMR !== 'true',
+      hmr: process.env.DISABLE_HMR === 'true' ? false : undefined,
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },
   };
