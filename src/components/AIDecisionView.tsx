@@ -59,7 +59,7 @@ export const AIDecisionView: React.FC<AIDecisionViewProps> = ({
   return (
     <motion.div
       style={prefersReducedMotion ? undefined : { scale: breatheScale, y: breatheY }}
-      className="space-y-6"
+      className="space-y-6 pb-16"
     >
       {/* Header Control Bar */}
       <div className="bg-white border border-slate-200 rounded-lg p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">

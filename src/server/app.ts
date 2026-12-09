@@ -97,6 +97,11 @@ export function parseModelJsonSafe(rawText: string): Record<string, unknown> {
   return parsed as Record<string, unknown>;
 }
 
+export function isQuotaExhaustedError(err: unknown): boolean {
+  const msg = extractReadableErrorText(err).toUpperCase();
+  return msg.includes('RESOURCE_EXHAUSTED') || msg.includes('QUOTA EXCEEDED') || msg.includes('429');
+}
+
 export function isTransientAiOverload(err: unknown): boolean {
   const msg = extractReadableErrorText(err).toUpperCase();
   return (
@@ -105,6 +110,7 @@ export function isTransientAiOverload(err: unknown): boolean {
     msg.includes('HIGH DEMAND') ||
     msg.includes('OVERLOADED') ||
     msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('QUOTA EXCEEDED') ||
     msg.includes('429') ||
     msg.includes('TIMED OUT') ||
     msg.includes('ETIMEDOUT') ||
@@ -113,14 +119,14 @@ export function isTransientAiOverload(err: unknown): boolean {
 }
 
 /**
- * Calls `gemini-4-hydrogen` with a fast single backoff retry and tight per-call timeout,
- * falling back once to `gemini-3.1-flash-lite` if primary capacity remains congested.
+ * Calls `gemini-4-hydrogen` with a fast backoff retry on transient overload (skipping retry
+ * if daily/minute quota is exhausted), then tries `gemini-3.1-flash-lite` up to 2 attempts.
  */
 export async function generateContentResilient(
   ai: AiModelsClient,
   request: Omit<GenerateContentParameters, 'model'>,
 ) {
-  let lastError: unknown;
+  let primaryError: unknown;
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
@@ -129,12 +135,15 @@ export async function generateContentResilient(
           ...request,
           model: 'gemini-4-hydrogen',
         }),
-        12_000,
+        9_000,
       );
     } catch (err) {
-      lastError = err;
+      primaryError = err;
       if (!isTransientAiOverload(err)) {
         throw err;
+      }
+      if (isQuotaExhaustedError(err)) {
+        break;
       }
       if (attempt === 0) {
         await waitMs(220);
@@ -147,18 +156,30 @@ export async function generateContentResilient(
     delete fallbackConfig.thinkingConfig;
   }
 
-  try {
-    return await withTimeout(
-      ai.models.generateContent({
-        ...request,
-        config: fallbackConfig,
-        model: 'gemini-3.1-flash-lite',
-      }),
-      12_000,
-    );
-  } catch (fallbackErr) {
-    throw fallbackErr ?? lastError;
+  let fallbackError: unknown;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      return await withTimeout(
+        ai.models.generateContent({
+          ...request,
+          config: fallbackConfig,
+          model: 'gemini-3.1-flash-lite',
+        }),
+        9_000,
+      );
+    } catch (err) {
+      fallbackError = err;
+      if (!isTransientAiOverload(err) || attempt === 1) {
+        break;
+      }
+      await waitMs(350);
+    }
   }
+
+  if (isQuotaExhaustedError(primaryError) && fallbackError && isTransientAiOverload(fallbackError)) {
+    throw primaryError;
+  }
+  throw fallbackError ?? primaryError;
 }
 
 export function formatErrorResponse(err: unknown) {
@@ -166,14 +187,15 @@ export function formatErrorResponse(err: unknown) {
   const upper = message.toUpperCase();
   if (upper.includes('API_KEY_INVALID') || upper.includes('PERMISSION_DENIED') || upper.includes('403')) {
     return {
-      status: 403,
+      status: 401,
       message: 'AI key check failed. Please verify your API key in Settings > Secrets.',
     };
   }
-  if (upper.includes('RESOURCE_EXHAUSTED') || upper.includes('429')) {
+  if (upper.includes('RESOURCE_EXHAUSTED') || upper.includes('QUOTA EXCEEDED') || upper.includes('429')) {
     return {
       status: 429,
-      message: 'AI usage limit reached right now. Wait a moment and tap Retry.',
+      message:
+        'Free-tier AI request limit reached on this key. Select a billing-enabled key in Settings > Secrets or retry later.',
     };
   }
   if (
@@ -183,13 +205,13 @@ export function formatErrorResponse(err: unknown) {
     upper.includes('TIMED OUT')
   ) {
     return {
-      status: 503,
+      status: 500,
       message: 'AI servers are temporarily busy due to high traffic. Please tap Retry in a few seconds.',
     };
   }
   if (upper.includes('JSON') || upper.includes('PATTERN') || upper.includes('SYNTAX')) {
     return {
-      status: 502,
+      status: 500,
       message: 'AI reply could not be read cleanly. Please tap Retry.',
     };
   }

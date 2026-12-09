@@ -167,13 +167,13 @@ test('formatErrorResponse unwraps raw 503 UNAVAILABLE JSON errors cleanly for us
   );
   assert.equal(isTransientAiOverload(rawJsonErr), true);
   const formatted = formatErrorResponse(rawJsonErr);
-  assert.equal(formatted.status, 503);
+  assert.equal(formatted.status, 500);
   assert.ok(!formatted.message.includes('{'));
   assert.ok(formatted.message.includes('temporarily busy'));
 
-  assert.equal(formatErrorResponse(new Error('API_KEY_INVALID')).status, 403);
+  assert.equal(formatErrorResponse(new Error('API_KEY_INVALID')).status, 401);
   assert.equal(formatErrorResponse(new Error('RESOURCE_EXHAUSTED')).status, 429);
-  assert.equal(formatErrorResponse(new SyntaxError('Unexpected token in JSON')).status, 502);
+  assert.equal(formatErrorResponse(new SyntaxError('Unexpected token in JSON')).status, 500);
   assert.equal(formatErrorResponse(new Error('Unexpected upstream crash')).status, 500);
 });
 
@@ -294,8 +294,39 @@ test('AI routes succeed, retry transient 503s onto fallback model, and guard emp
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ question: 'Status check?', snapshot: validSnapshot }),
     });
-    assert.equal(emptyAskRes.status, 503);
+    assert.equal(emptyAskRes.status, 500);
   }, () => emptyClient);
+
+  const quotaThenFallbackCalls: string[] = [];
+  const quotaFallbackClient: AiModelsClient = {
+    models: {
+      generateContent: (async (params: { model: string }) => {
+        quotaThenFallbackCalls.push(params.model);
+        if (params.model === 'gemini-4-hydrogen') {
+          throw new Error('429 RESOURCE_EXHAUSTED');
+        }
+        if (quotaThenFallbackCalls.length === 2) {
+          throw new Error('503 UNAVAILABLE');
+        }
+        return { text: 'Recovered on lite fallback retry.' };
+      }) as never,
+    },
+  };
+  await withServer(25, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/api/ai/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: 'Check status?', snapshot: validSnapshot }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { answer: string };
+    assert.equal(body.answer, 'Recovered on lite fallback retry.');
+    assert.deepEqual(quotaThenFallbackCalls, [
+      'gemini-4-hydrogen',
+      'gemini-3.1-flash-lite',
+      'gemini-3.1-flash-lite',
+    ]);
+  }, () => quotaFallbackClient);
 });
 
 

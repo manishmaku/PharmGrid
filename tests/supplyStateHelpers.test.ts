@@ -20,9 +20,14 @@ test('readJsonSafely handles empty text, HTML non-JSON errors, API JSON errors, 
   const emptyParsed = await readJsonSafely(emptyRes);
   assert.equal(emptyParsed.ok, false);
 
-  const htmlRes = new Response('<html><body>504 Gateway Timeout</body></html>', { status: 504 });
+  const htmlRes = new Response('<html><title>Starting Server...</title><body>Warming</body></html>', {
+    status: 200,
+  });
   const htmlParsed = await readJsonSafely(htmlRes);
   assert.equal(htmlParsed.ok, false);
+  if (!htmlParsed.ok) {
+    assert.ok(htmlParsed.error.includes('warming up'));
+  }
 
   const apiErrRes = new Response(JSON.stringify({ error: 'Model busy' }), { status: 503 });
   const apiErrParsed = await readJsonSafely(apiErrRes);

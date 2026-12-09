@@ -29,6 +29,12 @@ export async function readJsonSafely<T>(
     }
     return { ok: true, data: parsed };
   } catch {
+    if (raw.includes('Starting Server') || raw.trimStart().startsWith('<')) {
+      return {
+        ok: false,
+        error: 'Server is warming up or AI gateway is temporarily busy. Please tap Retry in a few seconds.',
+      };
+    }
     return { ok: false, error: 'AI service returned an unreadable response. Please tap Retry.' };
   }
 }
@@ -120,7 +126,7 @@ export function mergeProcurementWithOverrides(
 export async function fetchJsonWithTimeout<T>(
   url: string,
   payload: unknown,
-  timeoutMs = 20_000,
+  timeoutMs = 25_000,
 ): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
